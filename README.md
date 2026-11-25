@@ -1,4 +1,4 @@
-# xfce-xp-luna-setup
+# xfce-xp-luna-automated-setup
 
 Idempotent installer that gives an XFCE session the B00merang **Windows XP Luna** look, a GNOME-like thin top panel, a always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
 

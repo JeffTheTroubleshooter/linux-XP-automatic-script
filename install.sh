@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# xfce-xp-luna-setup — idempotent Fedora installer for an XFCE session that
+# xfce-xp-luna-automated-setup — idempotent Fedora installer for an XFCE session that
 # uses the B00merang Windows XP Luna theme, a GNOME-like top panel, and Plank.
 # Does not change GNOME settings.
 set -euo pipefail
@@ -1631,7 +1631,7 @@ show_menu() {
   local choice
   printf '%s\n' \
     '' \
-    "xfce-xp-luna-setup ${VERSION}" \
+    "xfce-xp-luna-automated-setup ${VERSION}" \
     'Does not change GNOME settings.' \
     '' \
     '  1) Install' \
