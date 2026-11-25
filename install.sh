@@ -4,7 +4,7 @@
 # Does not change GNOME settings.
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
 ICON_BASE="Windows-XP-3.1"
@@ -20,6 +20,9 @@ LATEST_LINK="${BACKUP_ROOT}/latest"
 OVERRIDE_THEME="${HOME}/.local/share/icons/${ICON_OVERRIDE}"
 THUNAR_DESKTOP_USER="${HOME}/.local/share/applications/thunar.desktop"
 PLANK_AUTOSTART="${HOME}/.config/autostart/plank.desktop"
+ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
+PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
+RPM_SNAPSHOT="${BACKUP_ROOT}/rpm-before-install.txt"
 CLOCK_FMT='%a %b %-d %-I:%M:%S %p'
 CLOCK_FONT='Noto Sans 10'
 CLOCK_TOOLTIP='%A, %B %-d, %Y'
@@ -43,28 +46,56 @@ declare -A PLUGIN_ALIASES=(
 SKIP_PACKAGES=0
 DO_VERIFY=0
 DO_UNINSTALL=0
+DO_INSTALL=0
 RESET_DOCK=0
 VERIFY_ONLY=0
+DRY_RUN=0
+PURGE_PACKAGES=0
 INSTALL_START=""
 FAILS=0
 
+# Fedora packages this installer may install. Groups start with @.
+# wmctrl/xdotool are not used and are not installed.
+REQUIRED_PKGS=(
+  @xfce-desktop-environment
+  plank
+  xfce4-whiskermenu-plugin
+  xfce4-pulseaudio-plugin
+  xfce4-power-manager
+  xfce4-notifyd
+  unzip
+  curl
+  xrandr
+  gtk-update-icon-cache
+  xfconf
+  python3
+  systemd
+)
+
 usage() {
   cat <<EOF
-${SCRIPT_NAME} ${VERSION} — install or verify the XFCE XP Luna setup
+${SCRIPT_NAME} ${VERSION} — install, verify, or remove the XFCE XP Luna setup
 
 Usage:
-  ${SCRIPT_NAME}                Install (asks sudo only for dnf)
+  ${SCRIPT_NAME}                Interactive menu (Install / Verify / Remove / Quit)
+  ${SCRIPT_NAME} --install      Non-interactive install (sudo only for dnf)
   ${SCRIPT_NAME} --skip-packages
                                 Install without dnf (packages already present)
-  ${SCRIPT_NAME} --verify       Run checks only (no config changes except
-                                auto-fixing known wrong panel plugin names)
-  ${SCRIPT_NAME} --uninstall    Restore the XFCE config backed up on install
+  ${SCRIPT_NAME} --verify       Run install checks only
+  ${SCRIPT_NAME} --remove       Revert everything this script added
+  ${SCRIPT_NAME} --uninstall    Same as --remove
+  ${SCRIPT_NAME} --remove --dry-run
+                                Print what --remove would do, change nothing
+  ${SCRIPT_NAME} --remove --purge-packages
+                                Also sudo dnf remove packages this script
+                                installed (never pre-existing packages)
   ${SCRIPT_NAME} --reset-dock   On install, rebuild Plank pins from GNOME
                                 favorite-apps (default: keep an existing dock)
 
   --help                        Show this help
 
-Does not touch GNOME settings. Verification also runs at the end of install.
+Does not touch GNOME settings. Verification also runs at the end of install
+and after a successful remove.
 EOF
 }
 
@@ -155,16 +186,19 @@ restart_plank() {
 
 # --------------- backup / restore ---------------
 
-backup_xfce_config() {
-  local dest stamp
-  stamp="$(date +%Y%m%d-%H%M%S)"
-  dest="${BACKUP_ROOT}/${stamp}"
+# Copy one snapshot of the user's current XFCE/Plank files into $1
+capture_xfce_snapshot() {
+  local dest="$1"
   mkdir -p "${dest}/xfconf" "${dest}/panel" "${dest}/autostart" "${dest}/applications"
   if [[ -d "${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml" ]]; then
     cp -a "${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/." "${dest}/xfconf/" || true
   fi
   if [[ -d "${HOME}/.config/xfce4/panel" ]]; then
     cp -a "${HOME}/.config/xfce4/panel/." "${dest}/panel/" || true
+  fi
+  if [[ -d "${HOME}/.config/plank" ]]; then
+    mkdir -p "${dest}/plank"
+    cp -a "${HOME}/.config/plank/." "${dest}/plank/" || true
   fi
   [[ -f "${PLANK_AUTOSTART}" ]] && cp -a "${PLANK_AUTOSTART}" "${dest}/autostart/" || true
   [[ -f "${THUNAR_DESKTOP_USER}" ]] && cp -a "${THUNAR_DESKTOP_USER}" "${dest}/applications/" || true
@@ -175,27 +209,167 @@ backup_xfce_config() {
   if have xrandr; then
     xrandr --current > "${dest}/xrandr-before.txt" 2>/dev/null || true
   fi
+}
+
+backup_xfce_config() {
+  local dest stamp
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  dest="${BACKUP_ROOT}/${stamp}"
+  capture_xfce_snapshot "${dest}"
   ln -sfn "${dest}" "${LATEST_LINK}"
+  # Freeze the pre-script state once so --remove can revert to "how it was",
+  # not to the previous re-install.
+  if [[ ! -e "${ORIGINAL_BACKUP}" ]]; then
+    ln -sfn "${dest}" "${ORIGINAL_BACKUP}"
+    log "Saved original (pre-install) backup at ${dest}"
+  fi
   log "Backed up XFCE config to ${dest}"
+}
+
+remove_backup_source() {
+  # Prefer the first pre-install snapshot; fall back to the most recent backup.
+  if [[ -L "${ORIGINAL_BACKUP}" || -d "${ORIGINAL_BACKUP}" ]]; then
+    printf '%s\n' "$(readlink -f "${ORIGINAL_BACKUP}" 2>/dev/null || echo "${ORIGINAL_BACKUP}")"
+    return 0
+  fi
+  if [[ -L "${LATEST_LINK}" || -d "${LATEST_LINK}" ]]; then
+    printf '%s\n' "$(readlink -f "${LATEST_LINK}" 2>/dev/null || echo "${LATEST_LINK}")"
+    return 0
+  fi
+  return 1
 }
 
 # --------------- packages ---------------
 
+# Map a command to a Fedora package name for preflight hints.
+tool_package() {
+  case "$1" in
+    curl) echo curl ;;
+    unzip) echo unzip ;;
+    python3) echo python3 ;;
+    xrandr) echo xrandr ;;
+    xfconf-query) echo xfconf ;;
+    gtk-update-icon-cache) echo gtk-update-icon-cache ;;
+    gsettings) echo glib2 ;;
+    setsid) echo util-linux ;;
+    dnf) echo dnf ;;
+    sudo) echo sudo ;;
+    plank) echo plank ;;
+    xfce4-panel) echo xfce4-panel ;;
+    pactl) echo pulseaudio-utils ;;
+    coredumpctl) echo systemd ;;
+    *) echo "" ;;
+  esac
+}
+
+# Required command-line tools (not wmctrl/xdotool: this script does not use them).
+REQUIRED_TOOLS=(curl unzip python3 xrandr xfconf-query gtk-update-icon-cache gsettings setsid)
+INSTALL_TOOLS=(dnf sudo)
+
+preflight_deps() {
+  local t missing=() hint pkg need_dnf=0
+  log "Preflight: checking required tools"
+  for t in "${REQUIRED_TOOLS[@]}"; do
+    if have "${t}"; then
+      printf '  %-24s OK\n' "${t}"
+    else
+      pkg="$(tool_package "${t}")"
+      hint="${pkg:+ (dnf install ${pkg})}"
+      printf '  %-24s MISSING%s\n' "${t}" "${hint}"
+      missing+=("${t}")
+    fi
+  done
+  if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
+    need_dnf=1
+    for t in "${INSTALL_TOOLS[@]}"; do
+      if have "${t}"; then
+        printf '  %-24s OK\n' "${t}"
+      else
+        pkg="$(tool_package "${t}")"
+        hint="${pkg:+ (dnf install ${pkg})}"
+        printf '  %-24s MISSING%s\n' "${t}" "${hint}"
+        missing+=("${t}")
+      fi
+    done
+  fi
+  # Helpful, but not fatal if we are only installing packages or already have them.
+  for t in plank xfce4-panel pactl coredumpctl; do
+    if have "${t}"; then
+      printf '  %-24s OK\n' "${t}"
+    else
+      pkg="$(tool_package "${t}")"
+      printf '  %-24s missing (optional until packages are installed%s)\n' \
+        "${t}" "${pkg:+; dnf install ${pkg}}"
+    fi
+  done
+  if ((${#missing[@]})); then
+    warn "Missing required tools: ${missing[*]}"
+    return 1
+  fi
+  return 0
+}
+
+rpm_installed() {
+  rpm -q --quiet "$1" 2>/dev/null
+}
+
+# Record explicit required packages that are not already installed (not deps).
+# Groups are expanded when dnf is available; only missing member packages
+# are added to the manifest.
+collect_missing_required_pkgs() {
+  local pkg members
+  local -a missing=()
+  for pkg in "${REQUIRED_PKGS[@]}"; do
+    if [[ "${pkg}" == @* ]]; then
+      if have dnf; then
+        members="$(dnf -q group info "${pkg#@}" 2>/dev/null \
+          | awk '/^   / {print $1}' \
+          | grep -E '^[A-Za-z0-9][A-Za-z0-9._+-]*$' || true)"
+        if [[ -z "${members}" ]]; then
+          # Group not queryable; record the group token only if no xfce4-panel yet.
+          if ! rpm_installed xfce4-panel; then
+            missing+=("${pkg}")
+          fi
+        else
+          local m
+          for m in ${members}; do
+            rpm_installed "${m}" || missing+=("${m}")
+          done
+        fi
+      else
+        rpm_installed xfce4-panel || missing+=("${pkg}")
+      fi
+      continue
+    fi
+    if [[ "${pkg}" == systemd ]]; then
+      # Always present on Fedora Workstation; never mark it for purge.
+      continue
+    fi
+    rpm_installed "${pkg}" || missing+=("${pkg}")
+  done
+  if ((${#missing[@]})); then
+    printf '%s\n' "${missing[@]}" | awk 'NF && !seen[$0]++'
+  fi
+}
+
+write_package_manifest() {
+  local tmp
+  mkdir -p "${BACKUP_ROOT}"
+  tmp="$(collect_missing_required_pkgs || true)"
+  if [[ -z "${tmp}" ]]; then
+    log "All required packages already installed; package manifest is empty"
+    : > "${PKG_MANIFEST}"
+    return 0
+  fi
+  printf '%s\n' "${tmp}" > "${PKG_MANIFEST}"
+  log "Package manifest (will be newly installed):"
+  sed 's/^/  /' "${PKG_MANIFEST}"
+}
+
 install_packages() {
-  local pkgs
-  pkgs=(
-    @xfce-desktop-environment
-    plank
-    xfce4-whiskermenu-plugin
-    xfce4-pulseaudio-plugin
-    xfce4-power-manager
-    xfce4-notifyd
-    unzip
-    curl
-    xrandr
-  )
+  write_package_manifest
   log "Installing packages with dnf (sudo)"
-  sudo dnf install -y "${pkgs[@]}"
+  sudo dnf install -y "${REQUIRED_PKGS[@]}"
 }
 
 # --------------- themes / icons ---------------
@@ -851,39 +1025,379 @@ EOF
 
 # --------------- uninstall ---------------
 
-cmd_uninstall() {
-  local src
-  if [[ -L "${LATEST_LINK}" || -d "${LATEST_LINK}" ]]; then
-    src="${LATEST_LINK}"
-  else
-    die "No backup found in ${BACKUP_ROOT}. Nothing to restore."
+# Print or run a remove step. In dry-run mode nothing is changed.
+remove_step() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] %s\n' "$*"
+    return 0
   fi
-  log "Restoring XFCE config from ${src}"
-  mkdir -p "${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml" "${HOME}/.config/xfce4/panel"
-  if [[ -d "${src}/xfconf" ]]; then
-    cp -a "${src}/xfconf/." "${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/"
-  fi
-  if [[ -d "${src}/panel" ]]; then
-    cp -a "${src}/panel/." "${HOME}/.config/xfce4/panel/"
-  fi
-  if [[ -f "${src}/autostart/plank.desktop" ]]; then
-    mkdir -p "${HOME}/.config/autostart"
-    cp -a "${src}/autostart/plank.desktop" "${PLANK_AUTOSTART}"
-  else
-    rm -f "${PLANK_AUTOSTART}"
-  fi
-  if [[ -f "${src}/applications/thunar.desktop" ]]; then
-    mkdir -p "${HOME}/.local/share/applications"
-    cp -a "${src}/applications/thunar.desktop" "${THUNAR_DESKTOP_USER}"
-  else
-    rm -f "${THUNAR_DESKTOP_USER}"
-  fi
-  warn "Restored files. Log out of XFCE and back in to fully reload xfconf."
-  if xfce_session_live; then
-    restart_panel_safely || true
-  fi
-  log "Theme files under ~/.themes and ~/.icons were left in place."
+  log "$*"
 }
+
+remove_path() {
+  local path="$1"
+  if [[ -e "${path}" || -L "${path}" ]]; then
+    remove_step "Delete ${path}"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      rm -rf "${path}"
+    fi
+  else
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '  [dry-run] skip (already absent): %s\n' "${path}"
+    fi
+  fi
+}
+
+# Delete every "Windows XP *" theme folder in a themes directory.
+remove_xp_themes_in() {
+  local root="$1" f
+  [[ -d "${root}" ]] || return 0
+  for f in "${root}/Windows XP"*; do
+    [[ -e "${f}" || -L "${f}" ]] || continue
+    remove_path "${f}"
+  done
+}
+
+# Apply a backed-up xfconf XML into a live xfconfd, so restore takes effect
+# without relying only on files that xfconfd would otherwise overwrite.
+apply_xfconf_xml() {
+  local xml="$1"
+  [[ -f "${xml}" ]] || return 0
+  have xfconf-query || return 0
+  python3 - "${xml}" <<'PY'
+import subprocess, sys, xml.etree.ElementTree as ET
+
+xml_path = sys.argv[1]
+root = ET.parse(xml_path).getroot()
+channel = root.attrib.get("name")
+if not channel:
+    sys.exit(0)
+
+def xf(args):
+    subprocess.run(["xfconf-query"] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def walk(node, path):
+    typ = node.attrib.get("type", "empty")
+    name = node.attrib.get("name")
+    if name is None:
+        return
+    here = f"{path}/{name}" if path else "/" + name
+    children = list(node)
+    values = [c for c in children if c.tag == "value"]
+    props = [c for c in children if c.tag == "property"]
+    if typ == "array" or values:
+        types_vals = []
+        for v in values:
+            types_vals += ["-t", v.attrib.get("type", "string"), "-s", v.attrib.get("value", "")]
+        if types_vals:
+            xf(["-c", channel, "-p", here, "-n", "--force-array"] + types_vals)
+    elif typ not in ("empty", "", None) and "value" in node.attrib:
+        xf(["-c", channel, "-p", here, "-n", "-t", typ, "-s", node.attrib.get("value", "")])
+    for child in props:
+        walk(child, here)
+
+for child in list(root):
+    if child.tag == "property":
+        walk(child, "")
+PY
+}
+
+reset_xfconf_channel() {
+  local channel="$1" p
+  have xfconf-query || return 0
+  while IFS= read -r p; do
+    [[ -n "${p}" ]] || continue
+    xfconf-query -c "${channel}" -p "${p}" -r -R >/dev/null 2>&1 || true
+  done < <(xfconf-query -c "${channel}" -l 2>/dev/null || true)
+}
+
+restore_or_reset_xfconf() {
+  local src="${1:-}" channel xml dest_xml
+  local channels=(xsettings xfwm4 xfce4-panel displays)
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    mkdir -p "${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
+  fi
+  for channel in "${channels[@]}"; do
+    xml=""
+    if [[ -n "${src}" && -f "${src}/xfconf/${channel}.xml" ]]; then
+      xml="${src}/xfconf/${channel}.xml"
+    fi
+    dest_xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/${channel}.xml"
+    if [[ -n "${xml}" ]]; then
+      remove_step "Restore ${channel}.xml from ${xml}"
+      if [[ "${DRY_RUN}" -eq 0 ]]; then
+        cp -a "${xml}" "${dest_xml}"
+        if xfconf_ok; then
+          apply_xfconf_xml "${xml}" || warn "Could not apply ${channel} via xfconf-query; log out of XFCE to finish the restore"
+        fi
+      fi
+    else
+      remove_step "No ${channel}.xml backup; reset xfconf channel ${channel}"
+      if [[ "${DRY_RUN}" -eq 0 ]]; then
+        if xfconf_ok; then
+          reset_xfconf_channel "${channel}"
+        fi
+        rm -f "${dest_xml}"
+      fi
+    fi
+  done
+  if [[ -n "${src}" && -d "${src}/panel" ]]; then
+    remove_step "Restore ~/.config/xfce4/panel from backup"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      mkdir -p "${HOME}/.config/xfce4/panel"
+      rm -rf "${HOME}/.config/xfce4/panel/"*
+      cp -a "${src}/panel/." "${HOME}/.config/xfce4/panel/" || true
+    fi
+  fi
+}
+
+reload_xfce_after_restore() {
+  xfce_session_live || return 0
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] kill plank if running, then restart xfce4-panel with setsid\n'
+    return 0
+  fi
+  if pgrep -u "${USER}" -x plank >/dev/null 2>&1; then
+    log "Stopping Plank"
+    pkill -u "${USER}" -x plank || true
+    sleep 1
+  fi
+  if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+    xfce4-panel -q >/dev/null 2>&1 || true
+    sleep 1
+  fi
+  if pgrep -u "${USER}" -x xfconfd >/dev/null 2>&1; then
+    kill "$(pgrep -u "${USER}" -x xfconfd | head -1)" >/dev/null 2>&1 || true
+    sleep 0.5
+  fi
+  log "Restarting xfce4-panel with setsid"
+  ensure_panel_running || warn "xfce4-panel did not come back; run: setsid -f xfce4-panel"
+}
+
+purge_script_packages() {
+  local -a pkgs=() safe=() p
+  if [[ ! -s "${PKG_MANIFEST}" ]]; then
+    warn "No package manifest (or it is empty). Will not remove any packages."
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '  [dry-run] sudo dnf remove skipped (empty or missing %s)\n' "${PKG_MANIFEST}"
+    fi
+    return 0
+  fi
+  mapfile -t pkgs < <(awk 'NF && $1 !~ /^#/' "${PKG_MANIFEST}")
+  if ! ((${#pkgs[@]})); then
+    warn "Package manifest is empty; nothing to purge"
+    return 0
+  fi
+  for p in "${pkgs[@]}"; do
+    if [[ "${p}" == @* ]]; then
+      warn "Skipping group token in manifest (will not dnf remove ${p})"
+      continue
+    fi
+    if ! rpm_installed "${p}"; then
+      printf '  already absent: %s\n' "${p}"
+      continue
+    fi
+    safe+=("${p}")
+  done
+  if ! ((${#safe[@]})); then
+    log "No manifest packages are still installed"
+    return 0
+  fi
+  remove_step "sudo dnf remove -y ${safe[*]}"
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    sudo dnf remove -y "${safe[@]}"
+  fi
+}
+
+cmd_verify_removed() {
+  FAILS=0
+  printf '%s\n' '' 'Post-remove verification' '------------------------'
+  local ok detail src
+
+  ok=1; detail="no Windows XP theme dirs"
+  if compgen -G "${HOME}/.themes/Windows XP*" >/dev/null \
+    || compgen -G "${HOME}/.local/share/themes/Windows XP*" >/dev/null; then
+    ok=0
+    detail="still present under ~/.themes or ~/.local/share/themes"
+  fi
+  pass_fail "Luna/XP themes removed" "${ok}" "${detail}"
+
+  ok=1; detail="Windows-XP-3.1 and Windows-XP-Jeff gone"
+  if [[ -e "${HOME}/.icons/${ICON_BASE}" || -e "${HOME}/.local/share/icons/${ICON_BASE}" \
+     || -e "${HOME}/.icons/${ICON_OVERRIDE}" || -e "${HOME}/.local/share/icons/${ICON_OVERRIDE}" ]]; then
+    ok=0
+    detail="one or more icon theme dirs still exist"
+  fi
+  pass_fail "XP icon themes removed" "${ok}" "${detail}"
+
+  if [[ -e "${THUNAR_DESKTOP_USER}" ]]; then
+    pass_fail "thunar.desktop override removed" 0 "still at ${THUNAR_DESKTOP_USER}"
+  else
+    pass_fail "thunar.desktop override removed" 1 "absent"
+  fi
+
+  src="$(remove_backup_source 2>/dev/null || true)"
+  if [[ -e "${HOME}/.config/plank" ]]; then
+    if [[ -n "${src}" && -d "${src}/plank" ]]; then
+      pass_fail "plank config" 1 "restored from pre-install backup"
+    else
+      pass_fail "plank config removed" 0 "~/.config/plank still exists"
+    fi
+  else
+    pass_fail "plank config removed" 1 "absent"
+  fi
+
+  if [[ -e "${PLANK_AUTOSTART}" ]]; then
+    if [[ -n "${src}" && -f "${src}/autostart/plank.desktop" ]]; then
+      pass_fail "plank autostart" 1 "restored from pre-install backup"
+    else
+      pass_fail "plank autostart removed" 0 "still at ${PLANK_AUTOSTART}"
+    fi
+  else
+    pass_fail "plank autostart removed" 1 "absent"
+  fi
+
+  if [[ -e "${CACHE_DIR}" ]]; then
+    pass_fail "download cache removed" 0 "${CACHE_DIR} still exists"
+  else
+    pass_fail "download cache removed" 1 "absent"
+  fi
+
+  if pgrep -u "${USER}" -x plank >/dev/null 2>&1; then
+    pass_fail "plank not running" 0 "pid $(pgrep -u "${USER}" -x plank | tr '\n' ' ')"
+  else
+    pass_fail "plank not running" 1 "stopped"
+  fi
+
+  ok=1; detail="not set to Luna / Windows-XP-Jeff"
+  if xfconf_ok; then
+    local gtk icons xfwm
+    gtk="$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)"
+    icons="$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null || true)"
+    xfwm="$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null || true)"
+    if [[ "${gtk}" == "${THEME_GTK}" || "${icons}" == "${ICON_OVERRIDE}" || "${icons}" == "${ICON_BASE}" || "${xfwm}" == "${THEME_GTK}" ]]; then
+      ok=0
+      detail="GTK='${gtk}' icons='${icons}' xfwm='${xfwm}'"
+    else
+      detail="GTK='${gtk}' icons='${icons}' xfwm='${xfwm}'"
+    fi
+  else
+    detail="xfconfd not running (files restored; log out if needed)"
+  fi
+  pass_fail "xfconf theme not Luna" "${ok}" "${detail}"
+
+  if xfce_session_live; then
+    if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+      pass_fail "xfce4-panel running after remove" 1 "pid $(pgrep -u "${USER}" -x xfce4-panel | tr '\n' ' ')"
+    else
+      pass_fail "xfce4-panel running after remove" 0 "not running"
+    fi
+  else
+    pass_fail "xfce4-panel (session not XFCE)" 1 "skipped"
+  fi
+
+  printf '%s\n' '------------------------'
+  if [[ "${FAILS}" -eq 0 ]]; then
+    printf 'RESULT: ALL REMOVE CHECKS PASSED\n'
+    return 0
+  fi
+  printf 'RESULT: %s REMOVE CHECK(S) FAILED\n' "${FAILS}"
+  return 1
+}
+
+cmd_remove() {
+  local src=""
+  if src="$(remove_backup_source)"; then
+    log "Remove will restore XFCE config from ${src}"
+  else
+    warn "No pre-install backup found; xfconf channels will be reset instead"
+    src=""
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '%s\n' '' 'Remove dry-run (no changes will be made)' '----------------------------------------'
+  else
+    log "Reverting everything this script added (GNOME settings are not touched)"
+  fi
+
+  restore_or_reset_xfconf "${src}"
+
+  remove_xp_themes_in "${HOME}/.themes"
+  remove_xp_themes_in "${HOME}/.local/share/themes"
+  remove_path "${HOME}/.icons/${ICON_BASE}"
+  remove_path "${HOME}/.icons/${ICON_OVERRIDE}"
+  remove_path "${HOME}/.local/share/icons/${ICON_BASE}"
+  remove_path "${HOME}/.local/share/icons/${ICON_OVERRIDE}"
+
+  # A backup taken after an earlier install may already contain *our*
+  # Thunar override (Icon= points at Windows-XP-Jeff). Treat that as ours
+  # and delete it, so Remove does not "restore" the themed launcher.
+  if [[ -n "${src}" && -f "${src}/applications/thunar.desktop" ]]      && ! grep -q "Windows-XP-Jeff/128x128/places/folder.png" "${src}/applications/thunar.desktop"; then
+    remove_step "Restore pre-existing ${THUNAR_DESKTOP_USER}"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      mkdir -p "${HOME}/.local/share/applications"
+      cp -a "${src}/applications/thunar.desktop" "${THUNAR_DESKTOP_USER}"
+    fi
+  else
+    remove_path "${THUNAR_DESKTOP_USER}"
+  fi
+
+  if [[ -n "${src}" && -d "${src}/plank" ]]; then
+    remove_step "Restore pre-existing ~/.config/plank from backup"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      mkdir -p "${HOME}/.config/plank"
+      rm -rf "${HOME}/.config/plank/"*
+      cp -a "${src}/plank/." "${HOME}/.config/plank/" || true
+    fi
+  else
+    remove_path "${HOME}/.config/plank"
+    remove_step "dconf reset -f /net/launchpad/plank/  (Plank only; GNOME is not touched)"
+    if [[ "${DRY_RUN}" -eq 0 ]] && have dconf; then
+      dconf reset -f /net/launchpad/plank/ || true
+    fi
+  fi
+
+  # Same for Plank autostart: if the backup copy is the one this script
+  # writes (OnlyShowIn=XFCE + Exec=plank), delete it instead of restoring it.
+  if [[ -n "${src}" && -f "${src}/autostart/plank.desktop" ]]      && ! grep -q '^OnlyShowIn=XFCE;' "${src}/autostart/plank.desktop"; then
+    remove_step "Restore pre-existing ${PLANK_AUTOSTART}"
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      mkdir -p "${HOME}/.config/autostart"
+      cp -a "${src}/autostart/plank.desktop" "${PLANK_AUTOSTART}"
+    fi
+  else
+    remove_path "${PLANK_AUTOSTART}"
+  fi
+
+  remove_path "${CACHE_DIR}"
+
+  if [[ "${PURGE_PACKAGES}" -eq 1 ]]; then
+    purge_script_packages
+  else
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '  [dry-run] packages will be left installed (pass --purge-packages to remove only manifest entries)\n'
+      if [[ -s "${PKG_MANIFEST}" ]]; then
+        printf '  [dry-run] manifest packages:\n'
+        sed 's/^/    /' "${PKG_MANIFEST}"
+      else
+        printf '  [dry-run] no package manifest (or empty); --purge-packages would remove nothing\n'
+      fi
+    fi
+  fi
+
+  reload_xfce_after_restore
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '%s\n' '----------------------------------------' 'Dry-run complete. Nothing was changed.'
+    return 0
+  fi
+
+  log "Remove finished; running post-remove verification"
+  cmd_verify_removed
+}
+
+# Backwards-compatible name.
+cmd_uninstall() { cmd_remove "$@"; }
 
 # --------------- verify ---------------
 
@@ -1081,12 +1595,19 @@ cmd_verify() {
 # --------------- install ---------------
 
 cmd_install() {
+  if ! preflight_deps; then
+    die "Preflight failed. Install the missing packages (or fix PATH) and re-run."
+  fi
   record_install_start
   backup_xfce_config
   if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
     install_packages
   else
     log "Skipping package install (--skip-packages)"
+    if [[ ! -f "${PKG_MANIFEST}" ]]; then
+      mkdir -p "${BACKUP_ROOT}"
+      : > "${PKG_MANIFEST}"
+    fi
   fi
   download_zips
   install_themes
@@ -1104,30 +1625,79 @@ cmd_install() {
   cmd_verify
 }
 
-# --------------- args ---------------
+# --------------- menu + args ---------------
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --skip-packages) SKIP_PACKAGES=1; shift ;;
-    --verify)        VERIFY_ONLY=1; shift ;;
-    --uninstall)     DO_UNINSTALL=1; shift ;;
-    --reset-dock)    RESET_DOCK=1; shift ;;
-    -h|--help)       usage; exit 0 ;;
-    *)               usage; die "Unknown option: $1" ;;
+show_menu() {
+  local choice
+  printf '%s\n' \
+    '' \
+    "xfce-xp-luna-setup ${VERSION}" \
+    'Does not change GNOME settings.' \
+    '' \
+    '  1) Install' \
+    '  2) Verify' \
+    '  3) Remove' \
+    '  4) Quit' \
+    ''
+  printf 'Select [1-4]: '
+  IFS= read -r choice || choice=4
+  case "${choice}" in
+    1) DO_INSTALL=1 ;;
+    2) VERIFY_ONLY=1 ;;
+    3) DO_UNINSTALL=1 ;;
+    4|q|Q|"") log "Quit"; exit 0 ;;
+    *) die "Invalid choice: ${choice}" ;;
   esac
-done
+}
 
-if [[ "${VERIFY_ONLY}" -eq 1 && "${DO_UNINSTALL}" -eq 1 ]]; then
-  die "Use only one of --verify or --uninstall"
+# No arguments: interactive menu when a TTY is available.
+if [[ $# -eq 0 ]]; then
+  if [[ -t 0 ]]; then
+    show_menu
+  else
+    usage
+    die "No arguments. Use --install, --verify, or --remove, or run in a terminal for the menu."
+  fi
+else
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --install)        DO_INSTALL=1; shift ;;
+      --skip-packages)  SKIP_PACKAGES=1; DO_INSTALL=1; shift ;;
+      --verify)         VERIFY_ONLY=1; shift ;;
+      --remove|--uninstall) DO_UNINSTALL=1; shift ;;
+      --dry-run)        DRY_RUN=1; shift ;;
+      --purge-packages) PURGE_PACKAGES=1; shift ;;
+      --reset-dock)     RESET_DOCK=1; shift ;;
+      -h|--help)        usage; exit 0 ;;
+      *)                usage; die "Unknown option: $1" ;;
+    esac
+  done
+fi
+
+# --dry-run / --purge-packages only make sense with remove.
+if [[ "${DRY_RUN}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
+  die "--dry-run can only be used with --remove"
+fi
+if [[ "${PURGE_PACKAGES}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
+  die "--purge-packages can only be used with --remove"
+fi
+
+actions=0
+[[ "${DO_INSTALL}" -eq 1 ]] && actions=$((actions + 1))
+[[ "${VERIFY_ONLY}" -eq 1 ]] && actions=$((actions + 1))
+[[ "${DO_UNINSTALL}" -eq 1 ]] && actions=$((actions + 1))
+if [[ "${actions}" -gt 1 ]]; then
+  die "Use only one of --install, --verify, or --remove"
 fi
 
 if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
-  cmd_uninstall
-  exit 0
+  cmd_remove
+  exit $?
 fi
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
   cmd_verify
   exit $?
 fi
+# --install, --skip-packages, or menu option 1
 cmd_install
 exit $?
