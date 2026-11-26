@@ -190,20 +190,50 @@ GNOME stays installed. Switch the default session with `./install.sh --session g
 
 1. Press `Ctrl+Alt+F3`
 2. Log in as yourself
-3. Run:
+3. Check what is running, then revert and reboot:
 
 ```bash
+systemctl status display-manager gdm3 gdm lightdm --no-pager
+journalctl -b -u gdm -u gdm3 -u display-manager --no-pager
+cat /etc/X11/default-display-manager
+readlink -f /etc/systemd/system/display-manager.service
+grep -E '^(Session|XSession|SessionType)=' /var/lib/AccountsService/users/$USER
+
 sudo /path/to/xfce-xp-luna-automated-setup/setup-xp-login.sh --revert
 sudo reboot
 ```
 
-Or, from this repo: `sudo ./install.sh --xp-login-revert` and then reboot.
+Or, from this repo: `sudo ./install.sh --xp-login-revert` and then reboot. Revert is safe to re-run. It enables GDM first (resolving the `gdm` / `gdm3` unit name), then disables LightDM, writes `/etc/X11/default-display-manager` back to GDM, restores or strips `X-LightDM-Allow-Greeter` on `ubuntu.desktop` / `gnome.desktop` / `xfce.desktop`, and restores the saved AccountsService session (including Ubuntu's default session name `ubuntu`, not only `xfce` or `gnome`).
 
-Raw fallback if the script is missing:
+Raw fallback if the script is missing. Enable GDM first so a display manager stays selected, then disable LightDM:
 
 ```bash
-sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot   # Fedora
-sudo systemctl disable lightdm && sudo systemctl enable gdm3 --force && sudo reboot  # Ubuntu
+# Ubuntu
+sudo systemctl unmask gdm3 gdm
+sudo systemctl enable --force gdm3
+sudo systemctl disable lightdm
+sudo systemctl set-default graphical.target
+printf '%s\n' /usr/sbin/gdm3 | sudo tee /etc/X11/default-display-manager
+sudo reboot
+
+# Fedora
+sudo systemctl unmask gdm
+sudo systemctl enable --force gdm
+sudo systemctl disable lightdm
+sudo systemctl set-default graphical.target
+sudo reboot
+```
+
+If `systemctl status gdm3` (or `gdm`) shows the display manager is running but the screen is still black, force GDM to Xorg: in `/etc/gdm3/custom.conf` (Ubuntu) or `/etc/gdm/custom.conf` (Fedora), under `[daemon]`, set `WaylandEnable=false` (uncomment it if it is already there), then reboot. This is common in a QXL VM.
+
+If the greeter appears but a login goes black, the saved session may still be `xfce` from the WelcomeXP install. Reset it to Ubuntu GNOME (`ubuntu`) or Fedora GNOME (`gnome`):
+
+```bash
+U=$(busctl --system call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts FindUserByName s "$USER" | awk '{print $2}' | tr -d '"')
+sudo busctl --system call org.freedesktop.Accounts "$U" org.freedesktop.Accounts.User SetSession s ubuntu
+sudo busctl --system call org.freedesktop.Accounts "$U" org.freedesktop.Accounts.User SetXSession s ubuntu
+sudo busctl --system call org.freedesktop.Accounts "$U" org.freedesktop.Accounts.User SetSessionType s wayland
+sudo reboot
 ```
 
 ### Black screen after typing your password
@@ -224,6 +254,7 @@ Or, from this repo: `./install.sh --xp-login-fast-stop`. No reboot is required; 
 
 - **GNOME 50 shell theme is not supported.** Do not enable the GNOME Shell user-theme extension with Windows XP Luna. The shell theme looks broken on GNOME 50. This installer never touches GNOME settings.
 - **Black screen after typing your password (~45s).** After a WelcomeXP login, nody-greeter can hang on SIGTERM and systemd waits 45 seconds before killing the greeter session. The 5-second stop-timeout drop-in above fixes this. See [Black screen after typing your password](#black-screen-after-typing-your-password).
+- **Black screen after revert (or after a failed login install).** Older versions could leave no display manager, or abort revert when AccountsService still had Ubuntu's session name `ubuntu` (the script only accepted `xfce` or `gnome`). Current revert enables GDM first, then disables LightDM, always writes GDM into `/etc/X11/default-display-manager`, restores `ubuntu`/`gnome`/`xfce` session files, and restores Session, XSession, and SessionType. Re-run `sudo ./install.sh --xp-login-revert` even if a previous revert already removed the LightDM drop-in. See [If the login screen breaks](#if-the-login-screen-breaks).
 - **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY (`Ctrl+Alt+F3`) or after a remote login run: `sudo systemctl restart gdm` on Fedora, `sudo systemctl restart gdm3` on Ubuntu, or `sudo systemctl restart lightdm` if LightDM is the active display manager.
 - **BIOS Fast Boot / "no boot drive".** A firmware "no boot drive" message after a reboot is a firmware-side issue, not something this script changes. In the motherboard firmware, disable Fast Boot / Ultra Fast Boot if the machine skips the Fedora (or Ubuntu) UEFI entry. The verifier only *warns* if `efibootmgr` shows a legacy BBS device first in `BootOrder`; it never writes the boot order.
 - **Wrong panel plugin names crash the panel.** Always use the `.desktop` basename (`pulseaudio`, `power-manager-plugin`). The module names `pulseaudio-plugin` and `xfce4powermanager` are wrong. The “Plugin X could not be loaded, remove it?” dialog’s **Quit** button kills the entire panel, not just the plugin. This script names plugins correctly and the verifier auto-fixes those aliases.

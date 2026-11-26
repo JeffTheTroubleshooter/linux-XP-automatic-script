@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -111,7 +111,7 @@ Usage:
   ${SCRIPT_NAME} --verify        Check files and config (does not switch DM)
   ${SCRIPT_NAME} --dry-run       Print what install would do
   ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
-  ${SCRIPT_NAME} --session NAME  Set the user's default session to xfce or gnome
+  ${SCRIPT_NAME} --session NAME  Set the user's default session (xfce, gnome, or ubuntu)
   ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
   ${SCRIPT_NAME} --purge-nvm     With --revert, also remove nvm if this script installed it
   ${SCRIPT_NAME} --fast-stop     Apply only the 5s login-session stop-timeout fix (sudo)
@@ -139,14 +139,73 @@ the next login uses the shorter stop timeout.
 If the login screen fails after reboot: Ctrl+Alt+F3, log in, then:
   sudo ${SCRIPT_PATH} --revert
   sudo reboot
-Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 EOF
+  print_tty_recovery
 }
 
 info() { printf '%s\n' "-> $*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+print_tty_recovery() {
+  local gdm_unit="${GDM_UNIT:-}"
+  local gdm_bin="${GDM_BIN:-}"
+  local sess=ubuntu
+  if [ -z "$gdm_unit" ]; then
+    if [ "${DISTRO:-}" = debian ] || [ -x /usr/sbin/gdm3 ]; then
+      gdm_unit=gdm3
+    else
+      gdm_unit=gdm
+    fi
+  fi
+  if [ -z "$gdm_bin" ]; then
+    if [ -x /usr/sbin/gdm3 ]; then
+      gdm_bin=/usr/sbin/gdm3
+    else
+      gdm_bin=/usr/sbin/gdm
+    fi
+  fi
+  if [ "${DISTRO:-}" != debian ]; then
+    sess=gnome
+  fi
+  local gdm_conf=/etc/gdm/custom.conf
+  [ -f /etc/gdm3/custom.conf ] && gdm_conf=/etc/gdm3/custom.conf
+  cat <<EOF
+
+If the machine boots to a black screen, press Ctrl+Alt+F3, log in as yourself, and check:
+
+  systemctl status display-manager ${gdm_unit} lightdm --no-pager
+  journalctl -b -u gdm -u gdm3 -u display-manager --no-pager
+  cat /etc/X11/default-display-manager
+  readlink -f /etc/systemd/system/display-manager.service
+  grep -E '^(Session|XSession|SessionType)=' /var/lib/AccountsService/users/\$USER
+
+To restore a GDM login right now (enable GDM first, then disable LightDM):
+
+  sudo systemctl unmask ${gdm_unit} ${gdm_unit}.service gdm.service gdm3.service
+  sudo systemctl enable --force ${gdm_unit}
+  sudo systemctl disable lightdm
+  sudo systemctl set-default graphical.target
+  printf '%s\n' ${gdm_bin} | sudo tee /etc/X11/default-display-manager
+  sudo reboot
+
+If GDM is running but the screen is still black (common in a QXL VM with Wayland), force GDM to Xorg: in ${gdm_conf}, under [daemon], set WaylandEnable=false (uncomment it if it is already there), then:
+
+  sudo reboot
+
+If the greeter appears but a login goes black, reset the saved session to ${sess}:
+
+  U=\$(busctl --system call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts FindUserByName s "\$USER" | awk '{print \$2}' | tr -d '"')
+  sudo busctl --system call org.freedesktop.Accounts "\$U" org.freedesktop.Accounts.User SetSession s ${sess}
+  sudo busctl --system call org.freedesktop.Accounts "\$U" org.freedesktop.Accounts.User SetXSession s ${sess}
+  sudo busctl --system call org.freedesktop.Accounts "\$U" org.freedesktop.Accounts.User SetSessionType s wayland
+  sudo reboot
+
+Or run this script's revert (safe to re-run):
+  sudo ${SCRIPT_PATH} --revert && sudo reboot
+EOF
+
+}
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -165,16 +224,18 @@ read_os_release_field() {
   ' "${file}"
 }
 
+# Ubuntu's default GNOME session is ubuntu.desktop, not vanilla gnome.desktop.
+# Prefer that so install/revert target the session GDM actually starts.
 find_gnome_session() {
   local f
   for f in \
-    /usr/share/wayland-sessions/gnome.desktop \
     /usr/share/wayland-sessions/ubuntu.desktop \
     /usr/share/wayland-sessions/ubuntu-wayland.desktop \
+    /usr/share/wayland-sessions/gnome.desktop \
     /usr/share/wayland-sessions/gnome-wayland.desktop \
-    /usr/share/xsessions/gnome.desktop \
     /usr/share/xsessions/ubuntu.desktop \
-    /usr/share/xsessions/ubuntu-xorg.desktop
+    /usr/share/xsessions/ubuntu-xorg.desktop \
+    /usr/share/xsessions/gnome.desktop
   do
     if [ -f "${f}" ]; then
       printf '%s\n' "${f}"
@@ -308,6 +369,7 @@ init_distro() {
   fi
 
   apply_login_package_lists
+  resolve_gdm_paths || true
   found="$(find_gnome_session || true)"
   if [ -n "${found}" ]; then
     GNOME_DESKTOP="${found}"
@@ -351,6 +413,7 @@ run_pkg_install() {
   fi
   case "${DISTRO}" in
     debian)
+      preseed_current_display_manager
       sudo apt-get update
       sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
       ;;
@@ -358,6 +421,10 @@ run_pkg_install() {
       sudo dnf install -y "$@"
       ;;
   esac
+  # apt/dnf may enable LightDM as a side effect. Keep GDM as the next-boot
+  # display manager until switch_dm_to_lightdm runs at the end of a successful
+  # enable step, so a later failure (build, nvm, ...) does not leave a broken login.
+  reassert_gdm_after_packages
 }
 
 refuse_forced_real_install() {
@@ -450,10 +517,8 @@ If the login screen fails after reboot:
   2. sudo ${SCRIPT_PATH} --revert
   3. sudo reboot
 
-Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
-
 EOF
+  print_tty_recovery
 }
 
 pass() { printf '  PASS  %s\n' "$*"; }
@@ -504,6 +569,91 @@ run_as_target() {
   fi
 }
 
+list_session_desktop_files() {
+  local f
+  for f in \
+    /usr/share/xsessions/xfce.desktop \
+    /usr/share/wayland-sessions/ubuntu.desktop \
+    /usr/share/wayland-sessions/ubuntu-wayland.desktop \
+    /usr/share/wayland-sessions/gnome.desktop \
+    /usr/share/wayland-sessions/gnome-wayland.desktop \
+    /usr/share/xsessions/ubuntu.desktop \
+    /usr/share/xsessions/ubuntu-xorg.desktop \
+    /usr/share/xsessions/gnome.desktop
+  do
+    [ -f "$f" ] && printf '%s\n' "$f"
+  done
+}
+
+session_name_has_desktop() {
+  local name="$1"
+  [ -n "$name" ] || return 1
+  [ -f "/usr/share/wayland-sessions/${name}.desktop" ] \
+    || [ -f "/usr/share/xsessions/${name}.desktop" ]
+}
+
+default_restore_session() {
+  if session_name_has_desktop ubuntu; then
+    printf 'ubuntu\n'
+  elif session_name_has_desktop gnome; then
+    printf 'gnome\n'
+  elif session_name_has_desktop xfce; then
+    printf 'xfce\n'
+  fi
+}
+
+default_restore_session_type() {
+  local name="$1"
+  case "$name" in
+    xfce) printf 'x11\n' ;;
+    *)
+      if [ -f "/usr/share/wayland-sessions/${name}.desktop" ]; then
+        printf 'wayland\n'
+      else
+        printf 'x11\n'
+      fi
+      ;;
+  esac
+}
+
+resolve_gdm_paths() {
+  local cand id path
+  if [ -z "${GDM_BIN:-}" ] || [ ! -x "${GDM_BIN}" ]; then
+    if [ -x /usr/sbin/gdm3 ]; then
+      GDM_BIN=/usr/sbin/gdm3
+    elif [ -x /usr/sbin/gdm ]; then
+      GDM_BIN=/usr/sbin/gdm
+    fi
+  fi
+  for cand in ${GDM_SERVICE:-} gdm3.service gdm.service; do
+    [ -n "$cand" ] || continue
+    if systemctl cat "$cand" >/dev/null 2>&1; then
+      id="$(systemctl show -p Id --value "$cand" 2>/dev/null || true)"
+      if [ -n "$id" ]; then
+        GDM_SERVICE="$id"
+      else
+        GDM_SERVICE="$cand"
+      fi
+      GDM_UNIT="${GDM_SERVICE%.service}"
+      return 0
+    fi
+  done
+  for cand in gdm3.service gdm.service; do
+    for path in /lib/systemd/system/"$cand" /usr/lib/systemd/system/"$cand"; do
+      if [ -e "$path" ]; then
+        if [ -L "$path" ]; then
+          id="$(basename "$(readlink -f "$path")")"
+          GDM_SERVICE="$id"
+        else
+          GDM_SERVICE="$cand"
+        fi
+        GDM_UNIT="${GDM_SERVICE%.service}"
+        return 0
+      fi
+    done
+  done
+}
+
 accounts_path() {
   busctl --system call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts FindUserByName s "$TARGET_USER" \
     | awk '{print $2}' | tr -d '"'
@@ -520,30 +670,63 @@ get_as_property() {
 
 set_user_session() {
   local name=$1
+  local typ="${2:-}"
   local path
   case "$name" in
-    xfce|gnome) ;;
-    *) die "Session must be xfce or gnome (got: $name)" ;;
+    xfce|gnome|ubuntu|ubuntu-xorg|ubuntu-wayland|gnome-wayland|gnome-xorg) ;;
+    *)
+      if ! session_name_has_desktop "$name"; then
+        die "Session must be an installed session (xfce, gnome, ubuntu, ...) (got: $name)"
+      fi
+      ;;
   esac
   path="$(accounts_path)"
   [ -n "$path" ] || die "Could not find AccountsService user ${TARGET_USER}"
-  info "Setting ${TARGET_USER} AccountsService session to ${name}"
+  [ -n "$typ" ] || typ="$(default_restore_session_type "$name")"
+  info "Setting ${TARGET_USER} AccountsService session to ${name} (${typ})"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: busctl SetSession/SetXSession %s on %s\n' "$name" "$path"
-    if [ "$name" = gnome ]; then
-      printf 'WOULD: busctl SetSessionType wayland\n'
-    else
-      printf 'WOULD: busctl SetSessionType x11\n'
-    fi
+    printf 'WOULD: busctl SetSession/SetXSession %s SetSessionType %s on %s\n' "$name" "$typ" "$path"
     return 0
   fi
   busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSession s "$name" >/dev/null
   busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetXSession s "$name" >/dev/null
-  if [ "$name" = gnome ]; then
-    busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s wayland >/dev/null
-  else
-    busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s x11 >/dev/null
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s "$typ" >/dev/null
+}
+
+# Used by --revert. Never exits: a bad saved session must not leave the machine
+# with no display manager (switch_dm_to_gdm already ran) and an aborted restore.
+restore_accounts_session() {
+  local session="${1:-}" xsession="${2:-}" typ="${3:-}" path="" fallback=""
+  fallback="$(default_restore_session || true)"
+  if [ -n "$session" ] && ! session_name_has_desktop "$session"; then
+    warn "Saved session '${session}' has no .desktop file; using ${fallback:-xfce}"
+    session="${fallback:-xfce}"
+    xsession=""
+    typ=""
   fi
+  if [ -z "$session" ]; then
+    session="${fallback:-}"
+    if [ -z "$session" ]; then
+      warn "No AccountsService session to restore and no default session file was found"
+      return 0
+    fi
+    info "No saved AccountsService session; setting ${TARGET_USER} to ${session}"
+  fi
+  [ -n "$xsession" ] || xsession="$session"
+  [ -n "$typ" ] || typ="$(default_restore_session_type "$session")"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: restore AccountsService Session=%s XSession=%s SessionType=%s for %s\n' "$session" "$xsession" "$typ" "$TARGET_USER"
+    return 0
+  fi
+  path="$(accounts_path 2>/dev/null || true)"
+  if [ -z "$path" ]; then
+    warn "Could not find AccountsService user ${TARGET_USER}; leaving session unchanged"
+    return 0
+  fi
+  info "Restoring AccountsService session for ${TARGET_USER} to ${session} (${typ})"
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSession s "$session" >/dev/null     || warn "Could not restore AccountsService Session"
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetXSession s "$xsession" >/dev/null     || warn "Could not restore AccountsService XSession"
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s "$typ" >/dev/null     || warn "Could not restore AccountsService SessionType"
 }
 
 fetch_sources() {
@@ -888,6 +1071,38 @@ missing_pkgs() {
   done
 }
 
+preseed_current_display_manager() {
+  [ "$DISTRO" = debian ] || return 0
+  local current=""
+  if [ -f /etc/X11/default-display-manager ]; then
+    current="$(tr -d ' \t\n' < /etc/X11/default-display-manager)"
+  fi
+  [ -n "$current" ] || current="${GDM_BIN}"
+  [ -n "$current" ] || return 0
+  info "Preseeding shared/default-x-display-manager to ${current} so apt does not switch the login manager mid-install"
+  echo "shared/default-x-display-manager select ${current}" | debconf-set-selections 2>/dev/null || true
+}
+
+reassert_gdm_after_packages() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: keep %s as the display manager after package install until LightDM is explicitly enabled\n' "${GDM_UNIT:-gdm}"
+    return 0
+  fi
+  info "Keeping ${GDM_UNIT:-gdm} as the display manager after package install until LightDM is explicitly enabled"
+  resolve_gdm_paths || true
+  write_default_display_manager_if_debian "${GDM_BIN}"
+  if [ -n "${GDM_SERVICE:-}" ]; then
+    systemctl unmask "$GDM_SERVICE" >/dev/null 2>&1 || true
+    systemctl enable --force "$GDM_SERVICE" >/dev/null 2>&1 \
+      || systemctl enable --force gdm.service >/dev/null 2>&1 \
+      || systemctl enable --force gdm3.service >/dev/null 2>&1 \
+      || warn "Could not re-enable ${GDM_SERVICE} after package install"
+  fi
+  if systemctl list-unit-files lightdm.service >/dev/null 2>&1; then
+    systemctl disable lightdm.service >/dev/null 2>&1 || true
+  fi
+}
+
 install_packages() {
   local -a missing=()
   local p
@@ -988,6 +1203,72 @@ restore_file() {
   if [ -e "$bak" ]; then
     run cp -a "$bak" "$src"
   fi
+}
+
+resolve_backup_dir() {
+  local home cand
+  home="$(user_home)"
+  for cand in     "$BACKUP_DIR"     "${home}/.cache/xfce-xp-luna-setup/welcomexp-login/backup"     "${home}/welcomexp-login/backup"     /root/.cache/xfce-xp-luna-setup/welcomexp-login/backup     /root/welcomexp-login/backup
+  do
+    if [ -f "${cand}/state.env" ] || [ -d "${cand}/files" ]; then
+      if [ "$cand" != "$BACKUP_DIR" ]; then
+        info "Using backup directory ${cand} (work dir was ${BACKUP_DIR})"
+      fi
+      BACKUP_DIR="$cand"
+      STATE_FILE="${BACKUP_DIR}/state.env"
+      return 0
+    fi
+  done
+  return 1
+}
+
+strip_allow_greeter() {
+  local file="$1"
+  [ -f "$file" ] || return 0
+  grep -q '^X-LightDM-Allow-Greeter=' "$file" || return 0
+  info "Removing X-LightDM-Allow-Greeter from ${file} (no usable backup of this file)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: strip X-LightDM-Allow-Greeter from %s
+' "$file"
+    return 0
+  fi
+  python3 - "$file" <<'PYSTRIP'
+import pathlib, re, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+text = re.sub(
+    r"
+?# Added by welcomexp-login/setup-xp-login.sh[^
+]*
+X-LightDM-Allow-Greeter=.*
+?",
+    "
+",
+    text,
+)
+text = re.sub(r"
+?X-LightDM-Allow-Greeter=.*
+?", "
+", text)
+path.write_text(text)
+PYSTRIP
+}
+
+restore_managed_session_files() {
+  local f
+  # Restore every session file we may have backed up or annotated.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "${BACKUP_DIR}/files${f}" ]; then
+      restore_file "$f"
+    else
+      strip_allow_greeter "$f"
+    fi
+  done <<EOF
+$(list_session_desktop_files)
+$XFCE_DESKTOP
+$GNOME_DESKTOP
+EOF
 }
 
 ensure_allow_greeter() {
@@ -1179,44 +1460,110 @@ selinux_relabel() {
   run restorecon -Rv /opt/nody-greeter /usr/bin/nody-greeter /usr/share/web-greeter /usr/share/xgreeters /etc/lightdm/web-greeter.yml /etc/lightdm/Xgreeter /etc/lightdm/lightdm.conf.d || true
 }
 
+write_default_display_manager_if_debian() {
+  local bin="$1"
+  [ "$DISTRO" = debian ] || return 0
+  [ -n "$bin" ] || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: printf %%s\n %s > /etc/X11/default-display-manager\n' "$bin"
+    return 0
+  fi
+  mkdir -p /etc/X11
+  printf '%s\n' "$bin" > /etc/X11/default-display-manager
+}
+
 set_default_display_manager() {
   local bin="$1"
   [ "$DISTRO" = debian ] || return 0
   if [ -f /etc/X11/default-display-manager ]; then
     backup_file /etc/X11/default-display-manager
   fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: printf %%s\n %s > /etc/X11/default-display-manager\n' "$bin"
+  write_default_display_manager_if_debian "$bin"
+}
+
+current_default_display_manager() {
+  [ -f /etc/X11/default-display-manager ] || return 0
+  tr -d ' \t\n' < /etc/X11/default-display-manager
+}
+
+# After restoring a backup, still force GDM if the file is missing or still
+# points at LightDM (backup taken from a partial earlier run, or no backup).
+ensure_default_display_manager_is_gdm() {
+  [ "$DISTRO" = debian ] || return 0
+  local cur=""
+  cur="$(current_default_display_manager || true)"
+  if [ -n "$cur" ] && [ "$cur" = "$GDM_BIN" ]; then
     return 0
   fi
-  printf '%s\n' "$bin" > /etc/X11/default-display-manager
+  info "Writing ${GDM_BIN} to /etc/X11/default-display-manager (was ${cur:-empty})"
+  write_default_display_manager_if_debian "$GDM_BIN"
 }
 
 restore_default_display_manager() {
   [ "$DISTRO" = debian ] || return 0
   if [ -e "${BACKUP_DIR}/files/etc/X11/default-display-manager" ]; then
     restore_file /etc/X11/default-display-manager
-    return 0
   fi
+  ensure_default_display_manager_is_gdm
+}
+
+enable_gdm_unit() {
+  local cand
+  resolve_gdm_paths || true
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: printf %%s\n %s > /etc/X11/default-display-manager\n' "$GDM_BIN"
+    printf 'WOULD: systemctl unmask %s; systemctl enable --force %s; systemctl set-default graphical.target\n' "${GDM_SERVICE}" "${GDM_SERVICE}"
     return 0
   fi
-  printf '%s\n' "$GDM_BIN" > /etc/X11/default-display-manager
+  systemctl unmask gdm.service >/dev/null 2>&1 || true
+  systemctl unmask gdm3.service >/dev/null 2>&1 || true
+  [ -n "${GDM_SERVICE:-}" ] && systemctl unmask "$GDM_SERVICE" >/dev/null 2>&1 || true
+  for cand in ${GDM_SERVICE:-} gdm.service gdm3.service; do
+    [ -n "$cand" ] || continue
+    if systemctl enable --force "$cand"; then
+      GDM_SERVICE="$cand"
+      GDM_UNIT="${GDM_SERVICE%.service}"
+      run systemctl set-default graphical.target
+      return 0
+    fi
+  done
+  return 1
+}
+
+disable_lightdm_unit() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: systemctl disable lightdm.service (if the unit exists)\n'
+    return 0
+  fi
+  if systemctl list-unit-files lightdm.service >/dev/null 2>&1 \
+    || [ -e /lib/systemd/system/lightdm.service ] \
+    || [ -e /usr/lib/systemd/system/lightdm.service ]; then
+    run systemctl disable lightdm.service || warn "Could not disable lightdm.service"
+  else
+    info "lightdm.service is not installed; nothing to disable"
+  fi
 }
 
 switch_dm_to_lightdm() {
-  info "Enabling LightDM and disabling ${GDM_UNIT} for the next boot (current session stays on the running display manager)"
+  info "Enabling LightDM first, then disabling ${GDM_UNIT} for the next boot (current session stays on the running display manager)"
   set_default_display_manager "$LIGHTDM_BIN"
-  run systemctl disable "$GDM_SERVICE"
   run systemctl enable --force lightdm.service
+  run systemctl disable "$GDM_SERVICE" || warn "Could not disable ${GDM_SERVICE}"
 }
 
 switch_dm_to_gdm() {
-  info "Enabling ${GDM_UNIT} and disabling LightDM for the next boot (current session is not stopped)"
+  info "Enabling ${GDM_UNIT} first, then disabling LightDM, so a display manager stays selected for the next boot"
+  resolve_gdm_paths || true
+  if ! enable_gdm_unit; then
+    die "Could not enable GDM (${GDM_SERVICE:-unknown}). LightDM was left as-is so a login manager remains available."
+  fi
+  disable_lightdm_unit
   restore_default_display_manager
-  run systemctl disable lightdm.service
-  run systemctl enable --force "$GDM_SERVICE"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    info "display-manager.service -> $(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || printf missing)"
+    if [ -f /etc/X11/default-display-manager ]; then
+      info "/etc/X11/default-display-manager: $(current_default_display_manager)"
+    fi
+  fi
 }
 
 do_install() {
@@ -1238,8 +1585,16 @@ do_install() {
     write_state
     backup_file /etc/lightdm/lightdm.conf
     backup_file "$WEB_GREETER_YML"
+    backup_file "$XGREETER"
+    backup_file /etc/X11/default-display-manager
     backup_file "$XFCE_DESKTOP"
     backup_file "$GNOME_DESKTOP"
+    local sess
+    while IFS= read -r sess; do
+      [ -n "$sess" ] && backup_file "$sess"
+    done <<EOF
+$(list_session_desktop_files)
+EOF
     backup_file "$DROPIN"
   fi
   if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
@@ -1278,9 +1633,12 @@ Next steps:
        sudo ${SCRIPT_PATH} --revert
        sudo reboot
 
+EOF
+  print_tty_recovery
+  cat <<EOF
 WelcomeXP cannot pick a desktop on the login screen.
 Your default session is XFCE (user-session=xfce, AccountsService Session=xfce).
-GNOME is still installed (wayland-sessions/gnome.desktop). To use it once:
+GNOME is still installed (${GNOME_DESKTOP}). To use it once:
   sudo ${SCRIPT_PATH} --session gnome
 then reboot or log in. Switch back with:
   sudo ${SCRIPT_PATH} --session xfce
@@ -1290,13 +1648,23 @@ EOF
 
 do_revert() {
   require_root --revert
-  [ -d "$BACKUP_DIR" ] || warn "No backup directory at ${BACKUP_DIR}; will still switch back to GDM"
+  resolve_gdm_paths || true
+  if resolve_backup_dir; then
+    info "Backup directory: ${BACKUP_DIR}"
+  else
+    warn "No backup directory at ${BACKUP_DIR}; will still switch back to GDM and strip leftover LightDM session keys"
+  fi
+  # Enable GDM before touching AccountsService or session files, and never abort
+  # later because of a saved session name such as "ubuntu".
   switch_dm_to_gdm
+  restore_file /etc/lightdm/lightdm.conf
   if [ -f "${BACKUP_DIR}/files${WEB_GREETER_YML}" ]; then
     restore_file "$WEB_GREETER_YML"
   fi
-  restore_file "$XFCE_DESKTOP"
-  restore_file "$GNOME_DESKTOP"
+  if [ -f "${BACKUP_DIR}/files${XGREETER}" ]; then
+    restore_file "$XGREETER"
+  fi
+  restore_managed_session_files
   if [ -e "$DROPIN" ]; then
     info "Removing ${DROPIN}"
     run rm -f "$DROPIN"
@@ -1305,10 +1673,9 @@ do_revert() {
   if [ -f "$STATE_FILE" ]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
-    if [ -n "${AS_SESSION:-}" ]; then
-      info "Restoring AccountsService session to ${AS_SESSION}"
-      set_user_session "$AS_SESSION" || warn "Could not restore AccountsService session"
-    fi
+    restore_accounts_session "${AS_SESSION:-}" "${AS_XSESSION:-}" "${AS_SESSION_TYPE:-}"
+  else
+    restore_accounts_session "" "" ""
   fi
   if [ "$PURGE_NVM" -eq 1 ]; then
     remove_script_nvm
@@ -1332,10 +1699,8 @@ do_revert() {
 Revert queued. The running display manager was NOT restarted.
 Reboot to return to GDM:
   sudo reboot
-
-Raw fallback if this script is missing:
-  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 EOF
+  print_tty_recovery
 }
 
 theme_is_welcomexp() {
@@ -1526,7 +1891,7 @@ prompt_revert() {
     info "Cancelled. Nothing was changed."
     exit 0
   fi
-  plan+=("Enable GDM, disable LightDM, restore backed-up login configs, and remove this script's 5s session stop-timeout drop-in if present")
+  plan+=("Enable GDM first, then disable LightDM, restore backed-up login configs (including ubuntu/gnome/xfce session files and AccountsService), and remove this script's 5s session stop-timeout drop-in if present")
   if [ "$PURGE" -eq 1 ]; then
     if confirm "Also remove the installed nody-greeter binary and WelcomeXP theme?" n; then
       plan+=("Purge nody-greeter and the WelcomeXP theme")
@@ -1631,7 +1996,7 @@ parse_args() {
       --session)
         DO_SESSION=1
         shift
-        [ $# -gt 0 ] || die "--session needs xfce or gnome"
+        [ $# -gt 0 ] || die "--session needs xfce, gnome, or ubuntu"
         SESSION_NAME=$1
         ;;
       *) die "Unknown argument: $1" ;;
@@ -1713,8 +2078,8 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
     if [ "$DISTRO" = debian ]; then
       info "Would write /usr/sbin/lightdm to /etc/X11/default-display-manager"
     fi
-    info "Would: systemctl disable ${GDM_SERVICE}"
     info "Would: systemctl enable --force lightdm.service"
+    info "Would: systemctl disable ${GDM_SERVICE}"
     info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
   fi
   if [ "$DO_STEP_FAST_STOP" -eq 1 ]; then

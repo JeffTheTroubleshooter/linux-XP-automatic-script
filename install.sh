@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
@@ -131,7 +131,7 @@ Usage:
   ${SCRIPT_NAME} --xp-login-fast-stop
                                 Apply only the 5s login-session stop-timeout
                                 fix (sudo; no display-manager change, no reboot)
-  ${SCRIPT_NAME} --session NAME Set the default session to xfce or gnome (sudo)
+  ${SCRIPT_NAME} --session NAME Set the default session to xfce, gnome, or ubuntu (sudo)
   ${SCRIPT_NAME} --dry-run      Show the install (or other action's) plan only
   ${SCRIPT_NAME} -y, --yes      Answer yes to every prompt (non-interactive)
   --help                        Show this help
@@ -255,8 +255,8 @@ If the login screen fails after reboot:
      or: sudo ./setup-xp-login.sh --revert
   3. sudo reboot
 
-Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
+Raw fallback (enable GDM first so a display manager stays selected):
+  sudo systemctl unmask ${GDM_UNIT} && sudo systemctl enable --force ${GDM_UNIT} && sudo systemctl disable lightdm && sudo systemctl set-default graphical.target && sudo reboot
 
 EOF
 }
@@ -1589,8 +1589,7 @@ cmd_xp_login() {
 cmd_xp_login_revert() {
   local -a plan=()
   if ! xp_login_is_installed && [[ "${DRY_RUN}" -eq 0 ]]; then
-    log "WelcomeXP login does not appear to be installed; nothing to revert"
-    return 0
+    log "WelcomeXP login does not appear to be installed (no marker or LightDM drop-in). The revert will still make sure GDM is the display manager, restore any saved session, and strip leftover LightDM session keys."
   fi
   require_prompts_ok
   log "Reverting the WelcomeXP login screen to GDM. The running display manager is not restarted."
@@ -1598,7 +1597,7 @@ cmd_xp_login_revert() {
     log "Cancelled. Nothing was changed."
     return 0
   fi
-  plan+=("Disable LightDM, enable GDM for the next boot, restore backed-up login configs, and remove this script's 5s session stop-timeout drop-in if present")
+  plan+=("Enable GDM first, then disable LightDM, restore backed-up login configs and the AccountsService session (including ubuntu), and remove this script's 5s session stop-timeout drop-in if present")
   local -a revert_args=(--yes --revert)
   if xp_login_nvm_marker_present; then
     if confirm "Also remove the nvm copy this script installed (only if the login script wrote its marker)?" n; then
@@ -1645,7 +1644,7 @@ cmd_xp_login_fast_stop() {
 }
 
 cmd_session() {
-  [[ -n "${SESSION_NAME}" ]] || die "--session needs xfce or gnome"
+  [[ -n "${SESSION_NAME}" ]] || die "--session needs xfce, gnome, or ubuntu"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '  [dry-run] sudo %s --session %s\n' "${XP_LOGIN_SCRIPT}" "${SESSION_NAME}"
     return 0
@@ -2816,7 +2815,7 @@ else
       --session)
         DO_SESSION=1
         shift
-        [[ $# -gt 0 ]] || die "--session needs xfce or gnome"
+        [[ $# -gt 0 ]] || die "--session needs xfce, gnome, or ubuntu"
         SESSION_NAME="$1"
         shift
         ;;
