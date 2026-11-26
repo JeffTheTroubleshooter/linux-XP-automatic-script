@@ -2,7 +2,9 @@
 
 Idempotent installer that gives an XFCE session the B00merang **Windows XP Luna** look, a GNOME-like thin top panel, a always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
 
-It does **not** change GNOME settings. Package install (and optional package purge) is the only step that uses `sudo`.
+An optional extra step can replace GDM with a Windows XP Welcome login screen (WelcomeXP + nody-greeter + LightDM). That step is **not** part of plain `--install`.
+
+The desktop install does **not** change GNOME settings. `sudo` is used for package install, optional package purge, and the optional login-screen install or revert. Display-manager changes are written for the next boot; the running login manager is never restarted by this script.
 
 ## What it does
 
@@ -16,6 +18,7 @@ It does **not** change GNOME settings. Package install (and optional package pur
 - Builds one thin top panel: Whisker Menu, expanding separators with a centered clock (`Wed Nov 25 4:14:05 AM` style), system tray, volume, power, and notifications. Plugin names are the `.desktop` basenames in `/usr/share/xfce4/panel/plugins/` — not the `X-XFCE-Module` field.
 - Pins Plank from `gsettings get org.gnome.shell favorite-apps` on first install (generic; no hardcoded app list). Nautilus/Files is mapped to Thunar when Thunar is present. Later runs keep an existing dock unless you pass `--reset-dock`. Autostart is `OnlyShowIn=XFCE;`.
 - Copies display layout from `~/.config/monitors.xml` when possible (best effort; connector names can differ between GNOME and X11).
+- Installs a login-time helper (`~/.local/bin/xfce-apply-display-layout` plus an XFCE autostart entry) that re-applies the saved layout by EDID and keeps the top panel on the primary monitor. The layout is derived at install time from the user's XFCE displays profile (matched to live EDID) or from `~/.config/monitors.xml` — it is not hard-coded to a particular machine.
 - Backs up the current XFCE config before changing it. The first backup is kept as `original` so **Remove** can restore how things were before the script ran.
 
 ## One-command usage
@@ -30,7 +33,9 @@ With no arguments this opens an interactive menu:
 1. Install
 2. Verify
 3. Remove
-4. Quit
+4. Install XP Welcome login screen
+5. Revert XP login to GDM
+6. Quit
 
 Non-interactive:
 
@@ -41,9 +46,13 @@ Non-interactive:
 ./install.sh --remove
 ./install.sh --remove --dry-run
 ./install.sh --remove --purge-packages
+./install.sh --xp-login
+./install.sh --xp-login --dry-run
+./install.sh --xp-login-revert
+./install.sh --session xfce     # or gnome
 ```
 
-On Fedora, `--install` asks for your sudo password only for `dnf`.
+On Fedora, `--install` asks for your sudo password only for `dnf`. `--xp-login` and `--xp-login-revert` also need sudo. Neither one restarts the running display manager; reboot when you are ready.
 
 ## Flags
 
@@ -54,12 +63,17 @@ On Fedora, `--install` asks for your sudo password only for `dnf`.
 | `--verify` | Run the install verification table only. Auto-fixes known wrong panel plugin-name aliases, and respawns the panel with `setsid -f xfce4-panel` if it is not running. |
 | `--remove` | Revert everything this script added (see [Remove](#remove)). |
 | `--uninstall` | Same as `--remove`. |
-| `--dry-run` | With `--remove` only: print what would be restored or deleted, and change nothing. |
+| `--dry-run` | With `--remove`, `--xp-login`, or `--xp-login-revert`: print what would happen, and change nothing. |
 | `--purge-packages` | With `--remove` only: `sudo dnf remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
+| `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). |
+| `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. |
+| `--session NAME` | Set the default session to `xfce` or `gnome` (AccountsService). Needs sudo. |
 | `--help` | Show usage. |
 
-Verification also runs automatically at the end of every install. A post-remove verification table runs after a real `--remove`.
+`--dry-run` can also be used with `--xp-login` or `--xp-login-revert`.
+
+Verification also runs automatically at the end of every desktop install. A post-remove verification table runs after a real `--remove`.
 
 ## Required packages
 
@@ -82,6 +96,14 @@ Fedora `dnf` packages the installer installs (when you do not pass `--skip-packa
 
 `wmctrl` and `xdotool` are **not** required and are not installed. A preflight check at the start of install lists missing tools and the package that provides each one.
 
+### WelcomeXP / nody-greeter packages
+
+These are installed only by `--xp-login` (or menu item 4), not by plain `--install`:
+
+`lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
+
+Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm` is installed for your user, the script installs that Node version and leaves your nvm default unchanged.
+
 ## Remove
 
 `./install.sh --remove` (or menu item 3, or `--uninstall`) reverts the script’s changes and does **not** touch GNOME settings:
@@ -95,6 +117,8 @@ Fedora `dnf` packages the installer installs (when you do not pass `--skip-packa
 - Deletes the download cache in `~/.cache/xfce-xp-luna-setup`.
 - Stops Plank and restarts `xfce4-panel` with `setsid` if you are in an XFCE session.
 - With `--purge-packages`, runs `sudo dnf remove` only on packages recorded in the manifest.
+- Deletes `~/.local/bin/xfce-apply-display-layout`, its XFCE autostart entry, and the saved EDID layout profile.
+- If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted.
 
 `--remove --dry-run` prints the same plan and exits without changing anything. After a real remove, a PASS/FAIL table confirms each item is gone (or correctly restored from the pre-install backup).
 
@@ -113,11 +137,45 @@ Fedora `dnf` packages the installer installs (when you do not pass `--skip-packa
 - Icon cache is present/valid
 - Thunar launcher uses the XP folder icon
 - No `coredumpctl` entries for `xfce4-panel`, `xfwm4`, `plank`, or `xfdesktop` since install start
+- The panel is set to `output-name=Primary` and a primary xrandr output exists
+- The top panel is on the primary monitor
+- **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
+
+## XP Welcome login screen
+
+`./install.sh --xp-login` (or menu item 4) runs the bundled `setup-xp-login.sh`. It:
+
+- Installs the LightDM / nody-greeter build packages listed above
+- Clones [WelcomeXP v0.4.2](https://github.com/mshernandez5/WelcomeXP) and [nody-greeter 1.6.2](https://github.com/JezerM/nody-greeter) into `~/welcomexp-login` if that tree already exists, otherwise into `~/.cache/xfce-xp-luna-setup/welcomexp-login`
+- Copies optional Tahoma fonts from a local Proton or Wine fonts folder when found (Franklin Gothic `FRADMIT.TTF` is also copied if present). Microsoft font binaries are **not** included in this repository and are never downloaded
+- Builds nody-greeter with Node 18.20.8 via nvm, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon`, and enables LightDM for the next boot
+
+GNOME stays installed. Switch the default session with `./install.sh --session gnome` or `--session xfce`.
+
+### If the login screen breaks
+
+1. Press `Ctrl+Alt+F3`
+2. Log in as yourself
+3. Run:
+
+```bash
+sudo /path/to/xfce-xp-luna-automated-setup/setup-xp-login.sh --revert
+sudo reboot
+```
+
+Or, from this repo: `sudo ./install.sh --xp-login-revert` and then reboot.
+
+Raw fallback if the script is missing:
+
+```bash
+sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+```
 
 ## Known issues
 
 - **GNOME 50 shell theme is not supported.** Do not enable the GNOME Shell user-theme extension with Windows XP Luna. The shell theme looks broken on GNOME 50. This installer never touches GNOME settings.
-- **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY or after a remote login run: `sudo systemctl restart gdm`.
+- **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY (`Ctrl+Alt+F3`) or after a remote login run: `sudo systemctl restart gdm` (or `sudo systemctl restart lightdm` if LightDM is the active display manager).
+- **BIOS Fast Boot / "no boot drive".** A firmware "no boot drive" message after a reboot is a firmware-side issue, not something this script changes. In the motherboard firmware, disable Fast Boot / Ultra Fast Boot if the machine skips the Fedora UEFI entry. The verifier only *warns* if `efibootmgr` shows a legacy BBS device first in `BootOrder`; it never writes the boot order.
 - **Wrong panel plugin names crash the panel.** Always use the `.desktop` basename (`pulseaudio`, `power-manager-plugin`). The module names `pulseaudio-plugin` and `xfce4powermanager` are wrong. The “Plugin X could not be loaded, remove it?” dialog’s **Quit** button kills the entire panel, not just the plugin. This script names plugins correctly and the verifier auto-fixes those aliases.
 - **Panel did not come back after a restart.** Start it with `setsid -f xfce4-panel`, not only `xfce4-panel -r` (`-r` does nothing if the process is already gone).
 - **Upstream 48px folder icons are missing** in B00merang Windows-XP icons 3.1, so Thunar (which often asks for 48px) would otherwise show a generic icon. The `Windows-XP-Jeff` override fills those sizes from the 128px XP yellow folder.
@@ -126,5 +184,7 @@ Fedora `dnf` packages the installer installs (when you do not pass `--skip-packa
 
 - Window and GTK theme: [B00merang-Project/Windows-XP](https://github.com/B00merang-Project/Windows-XP) (release 3.1)
 - Icon theme: [B00merang-Artwork/Windows-XP](https://github.com/B00merang-Artwork/Windows-XP) (release 3.1)
+- Welcome login theme: [mshernandez5/WelcomeXP](https://github.com/mshernandez5/WelcomeXP) (v0.4.2)
+- Greeter: [JezerM/nody-greeter](https://github.com/JezerM/nody-greeter) (1.6.2)
 
-Both B00merang projects are licensed under the **GNU General Public License v2.0**. This installer only downloads and installs those files into your home directory; it does not relicense them. See `LICENSE.md` in each upstream repository for the full GPL-2.0 text.
+Both B00merang projects are licensed under the **GNU General Public License v2.0**. This installer only downloads and installs those files into your home directory; it does not relicense them. See `LICENSE.md` in each upstream repository for the full GPL-2.0 text. WelcomeXP and nody-greeter are fetched at install time; see their repositories for their licenses.

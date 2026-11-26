@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Apply a saved XFCE display layout by EDID and keep the top panel on the primary.
+
+LightDM's NVIDIA X server can start with no primary output and a packed
+layout. xfsettingsd does not always re-apply the saved XFCE profile, so a
+panel with output-name=Primary can land on the wrong monitor.
+
+The layout is read from ~/.config/xfce4/xp-luna-setup-display-layout.json
+when that file exists. Otherwise it is derived at runtime from the user's
+XFCE displays profile (matched to live EDID) or ~/.config/monitors.xml.
+Nothing in this script is hard-coded to a particular machine or monitor.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+LOG = Path.home() / ".cache" / "xfce-apply-display-layout.log"
+PROFILE = Path.home() / ".config" / "xfce4" / "xp-luna-setup-display-layout.json"
+MONITORS_XML = Path.home() / ".config" / "monitors.xml"
+DISPLAYS_XML = (
+    Path.home() / ".config" / "xfce4" / "xfconf" / "xfce-perchannel-xml" / "displays.xml"
+)
+
+
+def log(msg: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{datetime.now().isoformat(timespec='seconds')} {msg}"
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+    print(line)
+
+
+def ensure_display_env() -> None:
+    os.environ.setdefault("DISPLAY", ":0")
+    if os.environ.get("XAUTHORITY") and Path(os.environ["XAUTHORITY"]).exists():
+        return
+    uid = os.getuid()
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or Path.home().name
+    for path in (
+        f"/run/lightdm/{user}/xauthority",
+        f"/run/user/{uid}/gdm/Xauthority",
+        f"/run/user/{uid}/Xauthority",
+        str(Path.home() / ".Xauthority"),
+    ):
+        if Path(path).exists():
+            os.environ["XAUTHORITY"] = path
+            return
+
+
+def xrandr(args: list[str]) -> str:
+    return subprocess.check_output(["xrandr", *args], text=True, errors="replace")
+
+
+def parse_edid(h: str) -> tuple[str, str]:
+    if not h or len(h) < 256:
+        return "", ""
+    b = bytes.fromhex(h)
+    model = serial = ""
+    for off in (54, 72, 90, 108):
+        if b[off : off + 3] != b"\x00\x00\x00":
+            continue
+        typ = b[off + 3]
+        val = (
+            b[off + 5 : off + 18]
+            .split(b"\n")[0]
+            .split(b"\x00")[0]
+            .decode("latin1", "replace")
+            .strip()
+        )
+        if typ == 0xFC:
+            model = val
+        elif typ == 0xFF:
+            serial = val
+    return model, serial
+
+
+def list_outputs() -> list[dict]:
+    raw = xrandr(["--props"])
+    cur = None
+    inedid = False
+    outputs: list[dict] = []
+    for line in raw.splitlines():
+        m = re.match(r"^(\S+)\s+(connected|disconnected)(.*)$", line)
+        if m:
+            if cur:
+                outputs.append(cur)
+            rest = m.group(3)
+            geom = None
+            g = re.search(r"(\d+)x(\d+)\+(\d+)\+(\d+)", rest)
+            if g:
+                geom = {
+                    "w": int(g.group(1)),
+                    "h": int(g.group(2)),
+                    "x": int(g.group(3)),
+                    "y": int(g.group(4)),
+                    "text": g.group(0),
+                }
+            cur = {
+                "output": m.group(1),
+                "state": m.group(2),
+                "primary": " primary " in f" {rest} ",
+                "geom": geom,
+                "edid": "",
+                "model": "",
+                "serial": "",
+            }
+            inedid = False
+            continue
+        if cur is None:
+            continue
+        if re.match(r"^\s+EDID:", line):
+            inedid = True
+            continue
+        if inedid:
+            if re.match(r"^\s*[0-9a-fA-F]{16,}\s*$", line):
+                cur["edid"] += line.strip()
+            else:
+                inedid = False
+    if cur:
+        outputs.append(cur)
+    for o in outputs:
+        if o["state"] == "connected":
+            o["model"], o["serial"] = parse_edid(o["edid"])
+    return outputs
+
+
+def wait_for_outputs(min_connected: int = 1, tries: int = 20) -> list[dict]:
+    last: list[dict] = []
+    min_connected = max(1, min_connected)
+    for i in range(tries):
+        try:
+            last = list_outputs()
+            connected = [o for o in last if o["state"] == "connected"]
+            if len(connected) >= min_connected:
+                return last
+            log(f"waiting for monitors ({len(connected)}/{min_connected}) try={i+1}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"xrandr not ready: {exc}")
+        time.sleep(0.5)
+    return last
+
+
+def load_monitors_xml(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    tree = ET.parse(path)
+    cfg = tree.find("configuration")
+    if cfg is None:
+        return []
+    monitors = []
+    for lm in cfg.findall("logicalmonitor"):
+        spec = lm.find("monitor/monitorspec")
+        mode = lm.find("monitor/mode")
+        if spec is None or mode is None:
+            continue
+        product = (spec.findtext("product") or "").strip()
+        models = [product] if product else []
+        # short product token, e.g. "HP W2071d" also matches "W2071d"
+        if " " in product:
+            models.append(product.split()[-1])
+        serial = (spec.findtext("serial") or "").strip()
+        monitors.append(
+            {
+                "models": models,
+                "serials": [serial] if serial else [],
+                "mode": f"{int(mode.findtext('width') or 0)}x{int(mode.findtext('height') or 0)}",
+                "rate": float(mode.findtext("rate") or 60),
+                "x": int(lm.findtext("x") or 0),
+                "y": int(lm.findtext("y") or 0),
+                "primary": lm.find("primary") is not None
+                and (lm.findtext("primary") or "yes") != "no",
+                "label": product or (spec.findtext("connector") or "monitor"),
+                "connector": (spec.findtext("connector") or "").strip(),
+            }
+        )
+    return monitors
+
+
+def load_xfce_displays(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    root = ET.parse(path).getroot()
+    default = None
+    for child in root:
+        if child.tag == "property" and child.attrib.get("name") == "Default":
+            default = child
+            break
+    if default is None:
+        return []
+    monitors = []
+    for output in list(default):
+        if output.tag != "property":
+            continue
+        name = output.attrib.get("name") or ""
+        props = {}
+
+        def walk(node, prefix=""):
+            n = node.attrib.get("name")
+            here = f"{prefix}/{n}" if prefix else n
+            if "value" in node.attrib:
+                props[here] = node.attrib["value"]
+            for c in node:
+                if c.tag == "property":
+                    walk(c, here)
+
+        for c in output:
+            if c.tag == "property":
+                walk(c)
+        if props.get("Active") == "false":
+            continue
+        monitors.append(
+            {
+                "output": name,
+                "mode": props.get("Resolution") or "",
+                "rate": float(props.get("RefreshRate") or 60),
+                "x": int(props.get("Position/X") or 0),
+                "y": int(props.get("Position/Y") or 0),
+                "primary": props.get("Primary") == "true",
+            }
+        )
+    return monitors
+
+
+def targets_from_xfce_and_live(xfce: list[dict], live: list[dict], xml_mons: list[dict]) -> list[dict]:
+    live_by_name = {o["output"]: o for o in live if o["state"] == "connected"}
+    if not xfce or not live_by_name:
+        return []
+    targets = []
+    for mon in xfce:
+        out = live_by_name.get(mon["output"])
+        models: list[str] = []
+        serials: list[str] = []
+        label = mon["output"]
+        if out:
+            if out.get("model"):
+                models.append(out["model"])
+            if out.get("serial"):
+                serials.append(out["serial"])
+        # Enrich from GNOME monitors.xml when serial or model matches.
+        for xm in xml_mons:
+            if (serials and any(s in xm["serials"] for s in serials)) or (
+                models and any(m in xm["models"] or xm_label_match(m, xm) for m in models)
+            ):
+                for m in xm["models"]:
+                    if m not in models:
+                        models.append(m)
+                for s in xm["serials"]:
+                    if s not in serials:
+                        serials.append(s)
+                label = xm["label"] or label
+                break
+        if not models and not serials:
+            return []
+        mode = mon["mode"] or (
+            f"{out['geom']['w']}x{out['geom']['h']}" if out and out.get("geom") else ""
+        )
+        if not mode:
+            return []
+        targets.append(
+            {
+                "models": models,
+                "serials": serials,
+                "mode": mode,
+                "rate": mon.get("rate") or 60,
+                "x": mon["x"],
+                "y": mon["y"],
+                "primary": mon["primary"],
+                "label": label,
+            }
+        )
+    return targets
+
+
+def xm_label_match(model: str, xm: dict) -> bool:
+    model_l = model.lower()
+    return any(model_l in m.lower() or m.lower() in model_l for m in xm["models"])
+
+
+def targets_from_live(live: list[dict]) -> list[dict]:
+    targets = []
+    for o in live:
+        if o["state"] != "connected" or not o.get("geom"):
+            continue
+        g = o["geom"]
+        targets.append(
+            {
+                "models": [o["model"]] if o.get("model") else [],
+                "serials": [o["serial"]] if o.get("serial") else [],
+                "mode": f"{g['w']}x{g['h']}",
+                "rate": 60,
+                "x": g["x"],
+                "y": g["y"],
+                "primary": bool(o.get("primary")),
+                "label": o.get("model") or o["output"],
+            }
+        )
+    return targets
+
+
+def derive_targets() -> list[dict]:
+    xml_mons = load_monitors_xml(MONITORS_XML)
+    xfce = load_xfce_displays(DISPLAYS_XML)
+    live: list[dict] = []
+    try:
+        live = list_outputs()
+    except Exception as exc:  # noqa: BLE001
+        log(f"live xrandr unavailable while deriving layout: {exc}")
+    from_xfce = targets_from_xfce_and_live(xfce, live, xml_mons)
+    if from_xfce:
+        log("derived layout from XFCE displays profile + live EDID")
+        return from_xfce
+    if xml_mons:
+        log(f"derived layout from {MONITORS_XML}")
+        return xml_mons
+    if live:
+        log("derived layout from the current xrandr layout")
+        return targets_from_live(live)
+    return []
+
+
+def load_profile() -> list[dict]:
+    if PROFILE.is_file():
+        try:
+            data = json.loads(PROFILE.read_text())
+            monitors = data.get("monitors") if isinstance(data, dict) else data
+            if isinstance(monitors, list) and monitors:
+                log(f"loaded layout profile {PROFILE}")
+                return monitors
+        except Exception as exc:  # noqa: BLE001
+            log(f"could not read {PROFILE}: {exc}")
+    return derive_targets()
+
+
+def write_profile(path: Path | None = None) -> Path:
+    dest = path or PROFILE
+    targets = derive_targets()
+    if not targets:
+        raise SystemExit("Could not derive a display layout (no XFCE profile, monitors.xml, or live outputs)")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"monitors": targets}
+    dest.write_text(json.dumps(payload, indent=2) + "\n")
+    log(f"wrote layout profile {dest} ({len(targets)} monitor(s))")
+    return dest
+
+
+def match_target(connected: list[dict], target: dict) -> dict | None:
+    serials = set(target.get("serials") or [])
+    models = set(target.get("models") or [])
+    for o in connected:
+        if o.get("serial") and o["serial"] in serials:
+            return o
+    for o in connected:
+        if o.get("model") and o["model"] in models:
+            return o
+    for o in connected:
+        model = o.get("model") or ""
+        if model and any(model.lower() in m.lower() or m.lower() in model.lower() for m in models):
+            return o
+    return None
+
+
+def layout_is_correct(connected: list[dict], mapping: list[tuple[dict, dict]]) -> bool:
+    for target, out in mapping:
+        geom = out.get("geom") or {}
+        if geom.get("x") != int(target["x"]) or geom.get("y") != int(target["y"]):
+            return False
+        if bool(out.get("primary")) != bool(target["primary"]):
+            return False
+        if f"{geom.get('w')}x{geom.get('h')}" != target["mode"]:
+            return False
+    return True
+
+
+def xfconf_set(path: str, typ: str, value: str) -> None:
+    subprocess.check_call(
+        ["xfconf-query", "-c", "displays", "-p", path, "-n", "-t", typ, "-s", value],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def sync_xfconf(mapping: list[tuple[dict, dict]]) -> None:
+    for target, out in mapping:
+        base = f"/Default/{out['output']}"
+        xfconf_set(f"{base}/Active", "bool", "true")
+        xfconf_set(f"{base}/Resolution", "string", target["mode"])
+        rate = target.get("rate")
+        if rate:
+            xfconf_set(f"{base}/RefreshRate", "double", str(rate))
+        xfconf_set(f"{base}/Rotation", "int", "0")
+        xfconf_set(f"{base}/Primary", "bool", "true" if target["primary"] else "false")
+        xfconf_set(f"{base}/Position/X", "int", str(int(target["x"])))
+        xfconf_set(f"{base}/Position/Y", "int", str(int(target["y"])))
+
+
+def apply_xrandr(mapping: list[tuple[dict, dict]]) -> None:
+    cmd = ["xrandr"]
+    for target, out in mapping:
+        cmd += [
+            "--output",
+            out["output"],
+            "--mode",
+            target["mode"],
+            "--pos",
+            f"{int(target['x'])}x{int(target['y'])}",
+        ]
+        rate = target.get("rate")
+        if rate:
+            cmd += ["--rate", f"{float(rate):.2f}".rstrip("0").rstrip(".")]
+        if target["primary"]:
+            cmd += ["--primary"]
+    log("running: " + " ".join(cmd))
+    subprocess.check_call(cmd)
+
+
+def panel_strut() -> tuple[int, int] | None:
+    """Return (strut_top_from_x, strut_top_to_x) for xfce4-panel, if any."""
+    try:
+        raw = subprocess.check_output(
+            ["xprop", "-root", "_NET_CLIENT_LIST"], text=True, errors="replace"
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    ids = re.findall(r"0x[0-9a-fA-F]+", raw)
+    for hid in ids:
+        try:
+            info = subprocess.check_output(["xprop", "-id", hid], text=True, errors="replace")
+        except subprocess.CalledProcessError:
+            continue
+        if 'WM_CLASS(STRING) = "xfce4-panel"' not in info and "Xfce4-panel" not in info:
+            continue
+        m = re.search(r"_NET_WM_STRUT_PARTIAL\(CARDINAL\) = ([0-9, ]+)", info)
+        if not m:
+            return None
+        vals = [int(x.strip()) for x in m.group(1).split(",")]
+        if len(vals) >= 10:
+            return vals[8], vals[9]
+    return None
+
+
+def panel_running() -> bool:
+    r = subprocess.run(
+        ["pgrep", "-u", str(os.getuid()), "-x", "xfce4-panel"], capture_output=True
+    )
+    return r.returncode == 0
+
+
+def restart_panel() -> None:
+    if panel_running():
+        log("restarting xfce4-panel")
+        subprocess.run(["xfce4-panel", "-r"], check=False)
+        time.sleep(1)
+        if panel_running():
+            return
+        log("xfce4-panel -r left no process; spawning")
+    else:
+        log("xfce4-panel not running; spawning")
+    subprocess.Popen(
+        ["setsid", "-f", "xfce4-panel"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(1)
+
+
+def apply_layout(targets: list[dict]) -> int:
+    if not targets:
+        log("ERROR: no display layout targets")
+        return 1
+    outputs = wait_for_outputs(min_connected=len(targets))
+    connected = [o for o in outputs if o["state"] == "connected"]
+    for o in connected:
+        log(
+            f"output {o['output']} model={o['model']!r} serial={o['serial']!r} "
+            f"geom={o['geom']} primary={o['primary']}"
+        )
+
+    mapping: list[tuple[dict, dict]] = []
+    used = set()
+    for target in targets:
+        out = match_target([o for o in connected if o["output"] not in used], target)
+        if not out:
+            log(f"ERROR: could not find {target.get('label') or target.get('mode')}")
+            return 1
+        used.add(out["output"])
+        mapping.append((target, out))
+        log(f"map {target.get('label', target['mode'])} -> {out['output']}")
+
+    already = layout_is_correct(connected, mapping)
+    if already:
+        log("layout already correct")
+    else:
+        apply_xrandr(mapping)
+        try:
+            sync_xfconf(mapping)
+        except Exception as exc:  # noqa: BLE001
+            log(f"xfconf sync warning: {exc}")
+
+    live = {o["output"]: o for o in list_outputs() if o["state"] == "connected"}
+    ok = True
+    primary_name = None
+    primary_x = 0
+    primary_w = 0
+    for target, out in mapping:
+        cur = live.get(out["output"])
+        if not cur or not cur.get("geom"):
+            log(f"ERROR: {out['output']} missing after apply")
+            ok = False
+            continue
+        g = cur["geom"]
+        want = f"{target['mode']}+{int(target['x'])}+{int(target['y'])}"
+        got = f"{g['w']}x{g['h']}+{g['x']}+{g['y']}"
+        prim = cur["primary"]
+        log(f"result {out['output']} {got} primary={prim} (want {want} primary={target['primary']})")
+        if got != want or bool(prim) != bool(target["primary"]):
+            ok = False
+        if target["primary"]:
+            primary_name = out["output"]
+            primary_x = int(target["x"])
+            primary_w = int(str(target["mode"]).split("x")[0])
+
+    if not ok:
+        return 1
+    if not primary_name:
+        log("WARNING: layout has no primary monitor")
+        return 1
+
+    strut = panel_strut()
+    need_restart = not panel_running()
+    if strut and primary_name:
+        start, end = strut
+        if start < primary_x or end < primary_x + primary_w - 1 or start > primary_x:
+            log(
+                f"panel strut {start}-{end} is not on primary {primary_name} "
+                f"({primary_x}-{primary_x + primary_w - 1})"
+            )
+            need_restart = True
+        else:
+            log(f"panel already on primary (strut {start}-{end})")
+    elif not strut:
+        log("panel window/strut not found")
+        need_restart = True
+
+    if need_restart or not already:
+        restart_panel()
+        time.sleep(1)
+        strut = panel_strut()
+        if strut:
+            log(f"panel strut after restart: {strut[0]}-{strut[1]}")
+            if strut[0] < primary_x or strut[1] < primary_x + primary_w - 1:
+                log("WARNING: panel still not on the primary monitor")
+                return 1
+        elif not panel_running():
+            log("WARNING: xfce4-panel is not running after restart")
+            return 1
+        else:
+            log("panel process is running; strut not readable yet")
+
+    log("done")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("-h", "--help"):
+        print(
+            "Usage: xfce-apply-display-layout [--write-profile [PATH]] [--apply]\n"
+            "  --write-profile  Derive a layout JSON from XFCE displays, monitors.xml, or xrandr\n"
+            "  --apply          Apply the saved (or derived) layout (default)"
+        )
+        return 0
+    if args and args[0] == "--write-profile":
+        path = Path(args[1]).expanduser() if len(args) > 1 else PROFILE
+        write_profile(path)
+        return 0
+    ensure_display_env()
+    log(f"start DISPLAY={os.environ.get('DISPLAY')} XAUTHORITY={os.environ.get('XAUTHORITY')}")
+    targets = load_profile()
+    return apply_layout(targets)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001
+        log(f"unhandled error: {exc}")
+        sys.exit(1)

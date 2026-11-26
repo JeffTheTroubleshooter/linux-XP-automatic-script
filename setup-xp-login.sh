@@ -1,0 +1,866 @@
+#!/usr/bin/env bash
+# setup-xp-login.sh — install or revert the WelcomeXP LightDM login screen on Fedora.
+# Does not restart the running display manager. Reboot after install or revert.
+set -euo pipefail
+
+VERSION="1.1.0"
+SCRIPT_PATH="$(readlink -f "$0")"
+SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
+TARGET_USER="${SUDO_USER:-${USER:-}}"
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    TARGET_USER="$SUDO_USER"
+  else
+    TARGET_USER="$(id -un)"
+  fi
+fi
+
+user_home() {
+  getent passwd "$TARGET_USER" | cut -d: -f6
+}
+
+# Sources are fetched at install time. Reuse ~/welcomexp-login when it already
+# has a checkout; otherwise use the luna-setup cache. Never use the repo tree
+# (that would invite committing fonts or nody-greeter build output).
+_pick_base_dir() {
+  local home
+  home="$(user_home)"
+  if [ -n "${WELCOMEXP_WORKDIR:-}" ]; then
+    printf '%s\n' "${WELCOMEXP_WORKDIR}"
+    return
+  fi
+  if [ -f "${home}/welcomexp-login/WelcomeXP/index.html" ] \
+    || [ -d "${home}/welcomexp-login/nody-greeter/.git" ]; then
+    printf '%s\n' "${home}/welcomexp-login"
+    return
+  fi
+  printf '%s\n' "${home}/.cache/xfce-xp-luna-setup/welcomexp-login"
+}
+BASE_DIR="$(_pick_base_dir)"
+WELCOMEXP_SRC="${BASE_DIR}/WelcomeXP"
+NODY_SRC="${BASE_DIR}/nody-greeter"
+BACKUP_DIR="${BASE_DIR}/backup"
+STATE_FILE="${BACKUP_DIR}/state.env"
+WELCOMEXP_REPO="https://github.com/mshernandez5/WelcomeXP.git"
+WELCOMEXP_TAG="v0.4.2"
+NODY_REPO="https://github.com/JezerM/nody-greeter.git"
+NODY_TAG="1.6.2"
+DROPIN="/etc/lightdm/lightdm.conf.d/99-welcomexp.conf"
+THEME_DEST="/usr/share/web-greeter/themes/WelcomeXP"
+WEB_GREETER_YML="/etc/lightdm/web-greeter.yml"
+NODY_BIN="/opt/nody-greeter/nody-greeter"
+NODY_LINK="/usr/bin/nody-greeter"
+XGREETER="/etc/lightdm/Xgreeter"
+XFCE_DESKTOP="/usr/share/xsessions/xfce.desktop"
+GNOME_DESKTOP="/usr/share/wayland-sessions/gnome.desktop"
+NODE_VERSION="18.20.8"
+DEFAULT_SESSION="xfce"
+REQUIRED_PKGS=(
+  lightdm
+  lightdm-gobject
+  lightdm-gobject-devel
+  gobject-introspection-devel
+  python3-setuptools
+  cairo-devel
+  gcc
+  gcc-c++
+  make
+  git
+  patch
+  pkgconf-pkg-config
+  libxcb-devel
+  libX11-devel
+  gtk3-devel
+  xsetroot
+)
+
+DO_INSTALL=0
+DO_REVERT=0
+DO_VERIFY=0
+DO_BUILD=0
+DO_SESSION=0
+DRY_RUN=0
+PURGE=0
+SESSION_NAME=""
+FAILS=0
+
+usage() {
+  cat <<EOF
+${SCRIPT_NAME} ${VERSION} — WelcomeXP login screen (nody-greeter + LightDM)
+
+Usage:
+  ${SCRIPT_NAME}                 Interactive menu
+  ${SCRIPT_NAME} install         Install (requires sudo)
+  ${SCRIPT_NAME} --install       Same as install
+  ${SCRIPT_NAME} --build         Build nody-greeter only (no sudo)
+  ${SCRIPT_NAME} --verify        Check files and config (does not switch DM)
+  ${SCRIPT_NAME} --dry-run       Print what install would do
+  ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
+  ${SCRIPT_NAME} --session NAME  Set the user's default session to xfce or gnome
+  ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
+
+Clones WelcomeXP ${WELCOMEXP_TAG} and nody-greeter ${NODY_TAG} at install
+time if they are not already in the work directory (${BASE_DIR} by default).
+Optional Tahoma fonts are copied from a local Proton/Wine fonts folder when
+found; they are never bundled with this script. Microsoft font binaries are
+not downloaded.
+
+This script never restarts the running display manager.
+After install or revert, reboot when you are ready.
+
+If the login screen fails after reboot: Ctrl+Alt+F3, log in, then:
+  sudo ${SCRIPT_PATH} --revert
+  sudo reboot
+Raw fallback:
+  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+EOF
+}
+
+info() { printf '%s\n' "-> $*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+pass() { printf '  PASS  %s\n' "$*"; }
+fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+
+is_root() { [ "$(id -u)" -eq 0 ]; }
+
+require_root() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "Dry run: skipping the root check ($*)"
+    return 0
+  fi
+  if ! is_root; then
+    die "Run this action with sudo: sudo ${SCRIPT_NAME} $*"
+  fi
+}
+
+run() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: %s\n' "$*"
+    return 0
+  fi
+  printf '+ %s\n' "$*"
+  "$@"
+}
+
+node_prefix() {
+  printf '%s/.nvm/versions/node/v%s' "$(user_home)" "$NODE_VERSION"
+}
+
+with_node18() {
+  local home prefix
+  home="$(user_home)"
+  prefix="$(node_prefix)"
+  if [ ! -x "${prefix}/bin/node" ]; then
+    die "Node ${NODE_VERSION} is not installed for ${TARGET_USER}. Expected ${prefix}/bin/node"
+  fi
+  env HOME="$home" PATH="${prefix}/bin:${PATH}" "$@"
+}
+
+run_as_target() {
+  local home
+  home="$(user_home)"
+  if is_root; then
+    run sudo -u "$TARGET_USER" env HOME="$home" PATH="$(node_prefix)/bin:${PATH}" "$@"
+  else
+    run env HOME="$home" PATH="$(node_prefix)/bin:${PATH}" "$@"
+  fi
+}
+
+accounts_path() {
+  busctl --system call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts FindUserByName s "$TARGET_USER" \
+    | awk '{print $2}' | tr -d '"'
+}
+
+get_as_property() {
+  local prop=$1
+  local path
+  path="$(accounts_path 2>/dev/null || true)"
+  [ -n "$path" ] || return 0
+  busctl --system get-property org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User "$prop" 2>/dev/null \
+    | awk '{print $2}' | tr -d '"'
+}
+
+set_user_session() {
+  local name=$1
+  local path
+  case "$name" in
+    xfce|gnome) ;;
+    *) die "Session must be xfce or gnome (got: $name)" ;;
+  esac
+  path="$(accounts_path)"
+  [ -n "$path" ] || die "Could not find AccountsService user ${TARGET_USER}"
+  info "Setting ${TARGET_USER} AccountsService session to ${name}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: busctl SetSession/SetXSession %s on %s\n' "$name" "$path"
+    if [ "$name" = gnome ]; then
+      printf 'WOULD: busctl SetSessionType wayland\n'
+    else
+      printf 'WOULD: busctl SetSessionType x11\n'
+    fi
+    return 0
+  fi
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSession s "$name" >/dev/null
+  busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetXSession s "$name" >/dev/null
+  if [ "$name" = gnome ]; then
+    busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s wayland >/dev/null
+  else
+    busctl --system call org.freedesktop.Accounts "$path" org.freedesktop.Accounts.User SetSessionType s x11 >/dev/null
+  fi
+}
+
+fetch_sources() {
+  if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$BASE_DIR"
+  fi
+  if [ ! -f "${WELCOMEXP_SRC}/index.html" ]; then
+    info "Cloning WelcomeXP ${WELCOMEXP_TAG}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'WOULD: git clone --depth 1 --branch %s %s %s\n' "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC"
+    else
+      rm -rf "$WELCOMEXP_SRC"
+      git clone --depth 1 --branch "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC"
+    fi
+  else
+    info "WelcomeXP sources already present at ${WELCOMEXP_SRC}"
+  fi
+  if [ ! -f "${NODY_SRC}/package.json" ]; then
+    info "Cloning nody-greeter ${NODY_TAG}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'WOULD: git clone --depth 1 --recurse-submodules --branch %s %s %s\n' "$NODY_TAG" "$NODY_REPO" "$NODY_SRC"
+    else
+      rm -rf "$NODY_SRC"
+      git clone --depth 1 --recurse-submodules --branch "$NODY_TAG" "$NODY_REPO" "$NODY_SRC"
+    fi
+  else
+    info "nody-greeter sources already present at ${NODY_SRC}"
+    if [ "$DRY_RUN" -eq 0 ] && [ -f "${NODY_SRC}/.gitmodules" ]; then
+      git -C "$NODY_SRC" submodule update --init --recursive || warn "Could not update nody-greeter submodules"
+    fi
+  fi
+}
+
+find_tahoma_dir() {
+  local home dir
+  home="$(user_home)"
+  # Prefer official Proton wine fonts over per-game compatdata prefixes.
+  for dir in \
+    "${home}/.local/share/Steam/steamapps/common"/Proton*/files/share/wine/fonts \
+    "${home}/.steam/steam/steamapps/common"/Proton*/files/share/wine/fonts \
+    "${home}/.steam/root/steamapps/common"/Proton*/files/share/wine/fonts \
+    "${home}/.wine/drive_c/windows/Fonts" \
+    "${home}/.wine/drive_c/windows/fonts"
+  do
+    if [ -f "${dir}/tahoma.ttf" ] && [ -f "${dir}/tahomabd.ttf" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_fradmit() {
+  local home f
+  home="$(user_home)"
+  for f in \
+    "${home}/.local/share/Steam/steamapps/common"/Proton*/files/share/wine/fonts/FRADMIT.TTF \
+    "${home}/.wine/drive_c/windows/Fonts/FRADMIT.TTF" \
+    "${home}/.wine/drive_c/windows/Fonts/fradmit.ttf"
+  do
+    if [ -f "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+copy_welcome_fonts() {
+  local dest="${WELCOMEXP_SRC}/fonts"
+  local srcdir fradmit
+  if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$dest"
+  fi
+  if [ -f "${dest}/tahoma.ttf" ] && [ -f "${dest}/tahomabd.ttf" ]; then
+    info "Tahoma fonts already in ${dest}"
+  else
+    if srcdir="$(find_tahoma_dir)"; then
+      info "Copying Tahoma fonts from ${srcdir}"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'WOULD: cp %s/tahoma.ttf %s/tahomabd.ttf -> %s\n' "$srcdir" "$srcdir" "$dest"
+      else
+        cp -a "${srcdir}/tahoma.ttf" "${srcdir}/tahomabd.ttf" "$dest/"
+      fi
+    else
+      warn "Optional Tahoma fonts were not found in Proton or Wine font folders. WelcomeXP will still work, but the look will be less authentic. Place tahoma.ttf and tahomabd.ttf in ${dest} if you have a licensed copy."
+    fi
+  fi
+  if [ -f "$dest/FRADMIT.TTF" ] || [ -f "$dest/fradmit.ttf" ]; then
+    info "Optional Franklin Gothic (FRADMIT.TTF) already present"
+  elif fradmit="$(find_fradmit)"; then
+    info "Copying optional FRADMIT.TTF from ${fradmit}"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'WOULD: cp %s -> %s\n' "$fradmit" "$dest/"
+    else
+      cp -a "$fradmit" "$dest/FRADMIT.TTF"
+    fi
+  else
+    info "Optional Franklin Gothic FRADMIT.TTF was not found; skipping"
+  fi
+}
+
+ensure_node18() {
+  local home nvmsh current
+  home="$(user_home)"
+  nvmsh="${home}/.nvm/nvm.sh"
+  if [ -x "$(node_prefix)/bin/node" ]; then
+    info "Node ${NODE_VERSION} already available at $(node_prefix)"
+    return 0
+  fi
+  if [ ! -s "$nvmsh" ]; then
+    die "Node ${NODE_VERSION} is not installed for ${TARGET_USER}, and nvm was not found at ${nvmsh}.
+Install nvm for ${TARGET_USER}, then:
+  nvm install ${NODE_VERSION}
+(leave your nvm default unchanged), and re-run this script."
+  fi
+  info "Installing Node ${NODE_VERSION} with nvm for ${TARGET_USER} (nvm default is left unchanged)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: nvm install %s, then restore the previous nvm default alias\n' "$NODE_VERSION"
+    return 0
+  fi
+  run_as_target bash -c '
+    set -euo pipefail
+    export NVM_DIR="$1"
+    # shellcheck disable=SC1091
+    . "$1/nvm.sh"
+    current="$(nvm alias default 2>/dev/null || true)"
+    nvm install "$2"
+    if [ -n "$current" ] && [ "$current" != "N/A" ]; then
+      nvm alias default "$current" >/dev/null
+    fi
+  ' bash "${home}/.nvm" "$NODE_VERSION"
+  [ -x "$(node_prefix)/bin/node" ] || die "nvm install finished but $(node_prefix)/bin/node is missing"
+}
+
+missing_pkgs() {
+  local p
+  for p in "${REQUIRED_PKGS[@]}"; do
+    rpm -q "$p" >/dev/null 2>&1 || printf '%s\n' "$p"
+  done
+}
+
+install_packages() {
+  local missing
+  missing="$(missing_pkgs | tr '\n' ' ')"
+  if [ -z "${missing// /}" ]; then
+    info "Required packages already installed"
+    return 0
+  fi
+  info "Installing packages: $missing"
+  # shellcheck disable=SC2086
+  run dnf install -y ${missing}
+}
+
+nody_is_built() {
+  [ -x "${NODY_SRC}/build/unpacked/opt/nody-greeter/nody-greeter" ] \
+    || [ -x "${NODY_SRC}/build/unpacked/opt/nody-greeter/electron" ]
+}
+
+build_nody() {
+  fetch_sources
+  ensure_node18
+  [ -d "$NODY_SRC" ] || die "Missing ${NODY_SRC}. Clone nody-greeter first."
+  if nody_is_built && [ "${FORCE_BUILD:-0}" != 1 ]; then
+    info "nody-greeter is already built at ${NODY_SRC}/build/unpacked"
+    return 0
+  fi
+  local missing
+  missing="$(missing_pkgs)"
+  if [ -n "$missing" ]; then
+    if is_root; then
+      install_packages
+    else
+      die "Build dependencies are not installed. Run:
+  sudo dnf install -y ${REQUIRED_PKGS[*]}
+then:
+  ${SCRIPT_PATH} --build"
+    fi
+  fi
+  info "Building nody-greeter 1.6.2 with Node ${NODE_VERSION} (this can take several minutes)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: npm install && npm run rebuild && npm run build  (in %s, Node %s)\n' "$NODY_SRC" "$NODE_VERSION"
+    return 0
+  fi
+  run_as_target bash -c 'set -euo pipefail; cd "$1"; node -v; npm install; npm run rebuild; npm run build' bash "$NODY_SRC"
+  nody_is_built || die "Build finished but ${NODY_SRC}/build/unpacked is missing the greeter binary"
+  info "Build complete"
+}
+
+backup_file() {
+  local src=$1
+  local dest_dir="${BACKUP_DIR}/files"
+  local dest="${dest_dir}${src}"
+  [ -e "$src" ] || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: backup %s -> %s\n' "$src" "$dest"
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  if [ ! -e "$dest" ]; then
+    cp -a "$src" "$dest"
+  fi
+}
+
+write_state() {
+  [ "$DRY_RUN" -eq 1 ] && return 0
+  mkdir -p "$BACKUP_DIR"
+  cat > "$STATE_FILE" <<EOF
+BACKUP_TIME="$(date --iso-8601=seconds)"
+GDM_ENABLED="$(systemctl is-enabled gdm.service 2>/dev/null || true)"
+LIGHTDM_ENABLED="$(systemctl is-enabled lightdm.service 2>/dev/null || true)"
+AS_SESSION="$(get_as_property Session || true)"
+AS_XSESSION="$(get_as_property XSession || true)"
+AS_SESSION_TYPE="$(get_as_property SessionType || true)"
+TARGET_USER="${TARGET_USER}"
+EOF
+}
+
+restore_file() {
+  local src=$1
+  local bak="${BACKUP_DIR}/files${src}"
+  if [ -e "$bak" ]; then
+    run cp -a "$bak" "$src"
+  fi
+}
+
+ensure_allow_greeter() {
+  local file=$1
+  [ -f "$file" ] || { warn "Session file missing: $file"; return 0; }
+  backup_file "$file"
+  if grep -q '^X-LightDM-Allow-Greeter=' "$file"; then
+    info "Already has X-LightDM-Allow-Greeter in $file"
+    return 0
+  fi
+  info "Adding X-LightDM-Allow-Greeter=true to $file"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: append X-LightDM-Allow-Greeter=true to %s\n' "$file"
+    return 0
+  fi
+  printf '\n# Added by welcomexp-login/setup-xp-login.sh so nody-greeter --debug can run from a session\nX-LightDM-Allow-Greeter=true\n' >> "$file"
+}
+
+set_web_greeter_theme() {
+  local yml=$WEB_GREETER_YML
+  [ -f "$yml" ] || die "Missing ${yml}. Did nody-greeter install correctly?"
+  backup_file "$yml"
+  info "Setting greeter theme to WelcomeXP in ${yml}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: set theme: WelcomeXP in %s\n' "$yml"
+    return 0
+  fi
+  python3 - "$yml" <<'PYTHEME'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+lines = text.splitlines(True)
+out, in_greeter, done = [], False, False
+for line in lines:
+    if line.startswith("greeter:"):
+        in_greeter = True
+        out.append(line)
+        continue
+    if in_greeter and line and not line.startswith((" ", "\t")) and not line.startswith("#"):
+        in_greeter = False
+    if in_greeter and line.lstrip().startswith("theme:") and not done:
+        indent = line[:len(line) - len(line.lstrip())]
+        out.append(f"{indent}theme: WelcomeXP\n")
+        done = True
+        continue
+    out.append(line)
+if not done:
+    sys.exit("Could not find greeter.theme in " + str(path))
+path.write_text("".join(out))
+PYTHEME
+}
+
+write_dropin() {
+  info "Writing ${DROPIN} (overrides /usr/share/lightdm/lightdm.conf.d/60-lightdm-gtk-greeter.conf)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: write %s with greeter-session=nody-greeter user-session=xfce autologin off\n' "$DROPIN"
+    return 0
+  fi
+  mkdir -p "$(dirname "$DROPIN")"
+  cat > "$DROPIN" <<EOF
+# Managed by ${SCRIPT_PATH}. Revert with: sudo ${SCRIPT_PATH} --revert
+# This file must win over 60-lightdm-gtk-greeter.conf, which sets lightdm-gtk-greeter.
+[Seat:*]
+greeter-session=nody-greeter
+user-session=${DEFAULT_SESSION}
+allow-guest=false
+autologin-guest=false
+# Keep autologin off (empty user disables it).
+autologin-user=
+greeter-wrapper=${XGREETER}
+EOF
+  chmod 644 "$DROPIN"
+}
+
+install_theme() {
+  [ -f "${WELCOMEXP_SRC}/index.html" ] || die "Missing WelcomeXP sources at ${WELCOMEXP_SRC}"
+  info "Installing WelcomeXP theme to ${THEME_DEST}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: copy %s -> %s and chmod 755\n' "$WELCOMEXP_SRC" "$THEME_DEST"
+    return 0
+  fi
+  mkdir -p "$(dirname "$THEME_DEST")"
+  rm -rf "$THEME_DEST"
+  mkdir -p "$THEME_DEST"
+  tar -C "$WELCOMEXP_SRC" --exclude='.git' -cf - . | tar -C "$THEME_DEST" -xf -
+  chmod -R a+rX "$THEME_DEST"
+}
+
+install_nody() {
+  nody_is_built || die "nody-greeter is not built. Run: ${SCRIPT_PATH} --build"
+  info "Installing nody-greeter to /opt/nody-greeter and /usr"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: node make install  (in %s)\n' "$NODY_SRC"
+    return 0
+  fi
+  (cd "$NODY_SRC" && with_node18 node make install)
+  [ -x "$NODY_BIN" ] || [ -x "${NODY_BIN%/*}/electron" ] || die "Install finished but ${NODY_BIN} is missing"
+  if [ ! -e "$NODY_LINK" ]; then
+    ln -s "$NODY_BIN" "$NODY_LINK"
+  fi
+}
+
+selinux_relabel() {
+  if ! command -v restorecon >/dev/null 2>&1; then
+    return 0
+  fi
+  info "Relabeling installed files for SELinux"
+  run restorecon -Rv /opt/nody-greeter /usr/bin/nody-greeter /usr/share/web-greeter /usr/share/xgreeters /etc/lightdm/web-greeter.yml /etc/lightdm/Xgreeter /etc/lightdm/lightdm.conf.d || true
+}
+
+switch_dm_to_lightdm() {
+  info "Enabling LightDM and disabling GDM for the next boot (current session stays on GDM)"
+  run systemctl disable gdm.service
+  run systemctl enable --force lightdm.service
+}
+
+switch_dm_to_gdm() {
+  info "Enabling GDM and disabling LightDM for the next boot (current session is not stopped)"
+  run systemctl disable lightdm.service
+  run systemctl enable --force gdm.service
+}
+
+do_install() {
+  require_root install
+  fetch_sources
+  copy_welcome_fonts
+  ensure_node18
+  [ -f "${WELCOMEXP_SRC}/index.html" ] || die "WelcomeXP is not at ${WELCOMEXP_SRC}"
+  [ -d "$NODY_SRC" ] || die "nody-greeter is not at ${NODY_SRC}"
+  [ -f "$XFCE_DESKTOP" ] || die "Missing ${XFCE_DESKTOP}"
+  [ -f "$GNOME_DESKTOP" ] || die "Missing ${GNOME_DESKTOP}. GNOME must stay reachable."
+  write_state
+  backup_file /etc/lightdm/lightdm.conf
+  backup_file "$WEB_GREETER_YML"
+  backup_file "$XFCE_DESKTOP"
+  backup_file "$GNOME_DESKTOP"
+  backup_file "$DROPIN"
+  install_packages
+  build_nody
+  install_nody
+  install_theme
+  set_web_greeter_theme
+  write_dropin
+  ensure_allow_greeter "$XFCE_DESKTOP"
+  ensure_allow_greeter "$GNOME_DESKTOP"
+  set_user_session "$DEFAULT_SESSION"
+  selinux_relabel
+  switch_dm_to_lightdm
+  cat <<EOF
+
+Install finished. The running login manager was NOT restarted.
+
+Next steps:
+  1. Optional but recommended: log out and back in through GDM (it is still running).
+     Then preview the theme without leaving GDM:
+       nody-greeter --debug
+     Close the window if the Windows XP login screen looks right.
+  2. Reboot to start LightDM with WelcomeXP.
+  3. If the login screen fails after reboot, use Ctrl+Alt+F3, log in, and run:
+       sudo ${SCRIPT_PATH} --revert
+       sudo reboot
+
+WelcomeXP cannot pick a desktop on the login screen.
+Your default session is XFCE (user-session=xfce, AccountsService Session=xfce).
+GNOME is still installed (wayland-sessions/gnome.desktop). To use it once:
+  sudo ${SCRIPT_PATH} --session gnome
+then reboot or log in. Switch back with:
+  sudo ${SCRIPT_PATH} --session xfce
+After you log into a session, LightDM/AccountsService remembers that last session.
+EOF
+}
+
+do_revert() {
+  require_root --revert
+  [ -d "$BACKUP_DIR" ] || warn "No backup directory at ${BACKUP_DIR}; will still switch back to GDM"
+  switch_dm_to_gdm
+  if [ -f "${BACKUP_DIR}/files${WEB_GREETER_YML}" ]; then
+    restore_file "$WEB_GREETER_YML"
+  fi
+  restore_file "$XFCE_DESKTOP"
+  restore_file "$GNOME_DESKTOP"
+  if [ -e "$DROPIN" ]; then
+    info "Removing ${DROPIN}"
+    run rm -f "$DROPIN"
+  fi
+  if [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    if [ -n "${AS_SESSION:-}" ]; then
+      info "Restoring AccountsService session to ${AS_SESSION}"
+      set_user_session "$AS_SESSION" || warn "Could not restore AccountsService session"
+    fi
+  fi
+  if [ "$PURGE" -eq 1 ]; then
+    info "Purging nody-greeter and the WelcomeXP theme"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'WOULD: node make uninstall; rm -rf %s\n' "$THEME_DEST"
+    else
+      if [ -f "${NODY_SRC}/make.js" ]; then
+        (cd "$NODY_SRC" && with_node18 node make uninstall) || warn "nody-greeter uninstall reported an error"
+      fi
+      rm -rf "$THEME_DEST"
+      rm -f "$NODY_LINK"
+    fi
+  else
+    info "Leaving nody-greeter and ${THEME_DEST} in place (use --purge to remove them)"
+  fi
+  cat <<EOF
+
+Revert queued. The running display manager was NOT restarted.
+Reboot to return to GDM:
+  sudo reboot
+
+Raw fallback if this script is missing:
+  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+EOF
+}
+
+theme_is_welcomexp() {
+  python3 - "$WEB_GREETER_YML" <<'PYCHECK'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().splitlines()
+in_g = False
+for line in text:
+    if line.startswith("greeter:"):
+        in_g = True
+        continue
+    if in_g and line and not line.startswith((" ", "\t")) and not line.startswith("#"):
+        in_g = False
+    if in_g and line.lstrip().startswith("theme:"):
+        sys.exit(0 if "WelcomeXP" in line else 1)
+sys.exit(1)
+PYCHECK
+}
+
+do_verify() {
+  info "Verify only — this does not switch the display manager"
+  [ -f "${WELCOMEXP_SRC}/index.html" ] && pass "WelcomeXP sources at ${WELCOMEXP_SRC}" || fail "WelcomeXP sources missing"
+  if [ -f "${WELCOMEXP_SRC}/fonts/tahoma.ttf" ]; then
+    pass "Tahoma fonts present in the theme"
+  else
+    warn "Optional Tahoma fonts are missing (look will be less authentic)"
+  fi
+  if [ -f "${NODY_SRC}/package.json" ] && grep -q '"version": "1.6.2"' "${NODY_SRC}/package.json"; then
+    pass "nody-greeter 1.6.2 sources at ${NODY_SRC}"
+  else
+    fail "nody-greeter 1.6.2 sources missing"
+  fi
+  if [ -x "$(node_prefix)/bin/node" ]; then
+    pass "Node ${NODE_VERSION} available at $(node_prefix)"
+  else
+    fail "Node ${NODE_VERSION} missing for ${TARGET_USER}"
+  fi
+  local missing
+  missing="$(missing_pkgs | tr '\n' ' ')"
+  if [ -z "${missing// /}" ]; then
+    pass "Build/runtime packages installed"
+  else
+    fail "Missing packages: $missing"
+  fi
+  if nody_is_built; then
+    pass "nody-greeter build exists (${NODY_SRC}/build/unpacked)"
+  else
+    fail "nody-greeter is not built yet (run this script with --build after installing packages)"
+  fi
+  if [ -x "$NODY_BIN" ] || [ -x "$NODY_LINK" ]; then
+    pass "nody-greeter binary installed (${NODY_BIN})"
+  else
+    fail "nody-greeter is not installed in /opt yet (expected until you run sudo install)"
+  fi
+  if [ -f /usr/share/xgreeters/nody-greeter.desktop ]; then
+    pass "Greeter desktop file in /usr/share/xgreeters"
+  else
+    fail "Missing /usr/share/xgreeters/nody-greeter.desktop (until install)"
+  fi
+  if [ -f "${THEME_DEST}/index.html" ]; then
+    pass "WelcomeXP theme installed at ${THEME_DEST}"
+  else
+    fail "Theme not installed at ${THEME_DEST} (until install)"
+  fi
+  if [ -f "$DROPIN" ]; then
+    grep -q 'greeter-session=nody-greeter' "$DROPIN" && pass "${DROPIN} sets greeter-session=nody-greeter" || fail "${DROPIN} exists but greeter-session is wrong"
+    grep -q "user-session=${DEFAULT_SESSION}" "$DROPIN" && pass "${DROPIN} sets user-session=${DEFAULT_SESSION}" || fail "${DROPIN} is missing user-session=${DEFAULT_SESSION}"
+    if grep -Eq '^autologin-user=$|^autologin-user=\s*$' "$DROPIN"; then
+      pass "${DROPIN} keeps autologin off"
+    else
+      fail "${DROPIN} does not clearly disable autologin"
+    fi
+  else
+    fail "${DROPIN} not present (until install)"
+  fi
+  if [ -f "$WEB_GREETER_YML" ]; then
+    if theme_is_welcomexp; then
+      pass "${WEB_GREETER_YML} theme is WelcomeXP"
+    else
+      fail "${WEB_GREETER_YML} theme is not WelcomeXP"
+    fi
+  else
+    fail "${WEB_GREETER_YML} not present (until install)"
+  fi
+  [ -f "$XFCE_DESKTOP" ] && pass "XFCE session file: ${XFCE_DESKTOP}" || fail "Missing XFCE session file"
+  [ -f "$GNOME_DESKTOP" ] && pass "GNOME session file: ${GNOME_DESKTOP}" || fail "Missing GNOME session file"
+  if [ -f "$XFCE_DESKTOP" ] && grep -q '^X-LightDM-Allow-Greeter=true' "$XFCE_DESKTOP"; then
+    pass "xfce.desktop allows nody-greeter --debug"
+  else
+    fail "xfce.desktop does not yet have X-LightDM-Allow-Greeter=true (until install; needs a new login to take effect)"
+  fi
+  local as_session
+  as_session="$(get_as_property Session || true)"
+  if [ "$as_session" = xfce ]; then
+    pass "AccountsService Session is xfce"
+  else
+    fail "AccountsService Session is '${as_session:-unknown}' (install sets xfce)"
+  fi
+  local gdm_en ldm_en gdm_act
+  gdm_en="$(systemctl is-enabled gdm.service 2>/dev/null || true)"
+  ldm_en="$(systemctl is-enabled lightdm.service 2>/dev/null || true)"
+  gdm_act="$(systemctl is-active gdm.service 2>/dev/null || true)"
+  info "Display manager: gdm enabled=${gdm_en} active=${gdm_act}; lightdm enabled=${ldm_en}"
+  if [ "$ldm_en" = enabled ] && [ "$gdm_en" != enabled ]; then
+    pass "LightDM is enabled for the next boot; GDM is not"
+  else
+    fail "LightDM is not the enabled display manager yet (current: gdm=${gdm_en}, lightdm=${ldm_en})"
+  fi
+  if command -v lightdm >/dev/null 2>&1; then
+    info "lightdm --show-config (effective settings):"
+    lightdm --show-config 2>/dev/null | sed 's/^/    /' || true
+  fi
+  echo
+  if [ "$FAILS" -eq 0 ]; then
+    info "All checks passed"
+    return 0
+  fi
+  info "${FAILS} check(s) failed. That is expected before you run sudo ${SCRIPT_NAME} install."
+  return 1
+}
+
+menu() {
+  if [ ! -t 0 ]; then
+    usage
+    exit 2
+  fi
+  cat <<EOF
+WelcomeXP login setup ${VERSION}
+
+  1) Install (needs sudo; does not reboot or restart GDM)
+  2) Verify
+  3) Revert to GDM (needs sudo)
+  4) Build nody-greeter only
+  5) Quit
+EOF
+  local choice
+  read -r -p "Choose: " choice
+  case "$choice" in
+    1) DO_INSTALL=1 ;;
+    2) DO_VERIFY=1 ;;
+    3) DO_REVERT=1 ;;
+    4) DO_BUILD=1 ;;
+    5|q|Q) exit 0 ;;
+    *) die "Invalid choice" ;;
+  esac
+}
+
+parse_args() {
+  if [ $# -eq 0 ]; then
+    menu
+    return
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      install|--install) DO_INSTALL=1 ;;
+      --revert|revert) DO_REVERT=1 ;;
+      --verify|verify) DO_VERIFY=1 ;;
+      --dry-run) DRY_RUN=1 ;;
+      --build|build) DO_BUILD=1 ;;
+      --purge) PURGE=1 ;;
+      --session)
+        DO_SESSION=1
+        shift
+        [ $# -gt 0 ] || die "--session needs xfce or gnome"
+        SESSION_NAME=$1
+        ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+    shift
+  done
+}
+
+parse_args "$@"
+
+if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && [ "$DO_REVERT" -eq 0 ] && [ "$DO_VERIFY" -eq 0 ] && [ "$DO_BUILD" -eq 0 ] && [ "$DO_SESSION" -eq 0 ]; then
+  DO_INSTALL=1
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  info "Dry run — no files, packages, or display managers will be changed"
+fi
+
+if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
+  info "Non-root dry run of the install plan"
+  info "Work directory: ${BASE_DIR}"
+  fetch_sources
+  copy_welcome_fonts
+  missing="$(missing_pkgs | tr '\n' ' ')"
+  if [ -n "${missing// /}" ]; then
+    info "Would install packages: $missing"
+  else
+    info "Packages already present"
+  fi
+  if nody_is_built; then
+    info "Would install already-built nody-greeter from ${NODY_SRC}/build/unpacked"
+  else
+    info "Would build nody-greeter with Node ${NODE_VERSION}, then install it"
+  fi
+  info "Would copy ${WELCOMEXP_SRC} -> ${THEME_DEST}"
+  info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off"
+  info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
+  info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
+  info "Would set AccountsService session for ${TARGET_USER} to xfce"
+  info "Would: systemctl disable gdm.service"
+  info "Would: systemctl enable --force lightdm.service"
+  info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
+  [ -f "$XFCE_DESKTOP" ] && info "XFCE session exists: $XFCE_DESKTOP" || warn "Missing $XFCE_DESKTOP"
+  [ -f "$GNOME_DESKTOP" ] && info "GNOME session exists: $GNOME_DESKTOP" || warn "Missing $GNOME_DESKTOP"
+  exit 0
+fi
+
+[ "$DO_BUILD" -eq 1 ] && build_nody
+[ "$DO_INSTALL" -eq 1 ] && do_install
+[ "$DO_REVERT" -eq 1 ] && do_revert
+[ "$DO_SESSION" -eq 1 ] && { require_root --session; set_user_session "$SESSION_NAME"; info "Session set to ${SESSION_NAME}. WelcomeXP will use this on the next login."; }
+[ "$DO_VERIFY" -eq 1 ] && do_verify

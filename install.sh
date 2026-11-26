@@ -4,7 +4,8 @@
 # Does not change GNOME settings.
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
 ICON_BASE="Windows-XP-3.1"
@@ -23,6 +24,13 @@ PLANK_AUTOSTART="${HOME}/.config/autostart/plank.desktop"
 ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
 PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
 RPM_SNAPSHOT="${BACKUP_ROOT}/rpm-before-install.txt"
+LAYOUT_BIN="${HOME}/.local/bin/xfce-apply-display-layout"
+LAYOUT_DESKTOP="${HOME}/.config/autostart/xfce-apply-display-layout.desktop"
+LAYOUT_PROFILE="${HOME}/.config/xfce4/xp-luna-setup-display-layout.json"
+LAYOUT_SRC="${SCRIPT_DIR}/files/xfce-apply-display-layout"
+XP_LOGIN_SCRIPT="${SCRIPT_DIR}/setup-xp-login.sh"
+XP_LOGIN_MARKER="${BACKUP_ROOT}/xp-login-installed"
+XP_LOGIN_DROPIN="/etc/lightdm/lightdm.conf.d/99-welcomexp.conf"
 CLOCK_FMT='%a %b %-d %-I:%M:%S %p'
 CLOCK_FONT='Noto Sans 10'
 CLOCK_TOOLTIP='%A, %B %-d, %Y'
@@ -47,6 +55,10 @@ SKIP_PACKAGES=0
 DO_VERIFY=0
 DO_UNINSTALL=0
 DO_INSTALL=0
+DO_XP_LOGIN=0
+DO_XP_LOGIN_REVERT=0
+DO_SESSION=0
+SESSION_NAME=""
 RESET_DOCK=0
 VERIFY_ONLY=0
 DRY_RUN=0
@@ -72,13 +84,33 @@ REQUIRED_PKGS=(
   systemd
 )
 
+# Installed only by --xp-login / menu item 4, not by the desktop --install.
+XP_LOGIN_PKGS=(
+  lightdm
+  lightdm-gobject
+  lightdm-gobject-devel
+  gobject-introspection-devel
+  python3-setuptools
+  cairo-devel
+  gcc
+  gcc-c++
+  make
+  git
+  patch
+  pkgconf-pkg-config
+  libxcb-devel
+  libX11-devel
+  gtk3-devel
+  xsetroot
+)
+
 usage() {
   cat <<EOF
 ${SCRIPT_NAME} ${VERSION} — install, verify, or remove the XFCE XP Luna setup
 
 Usage:
-  ${SCRIPT_NAME}                Interactive menu (Install / Verify / Remove / Quit)
-  ${SCRIPT_NAME} --install      Non-interactive install (sudo only for dnf)
+  ${SCRIPT_NAME}                Interactive menu
+  ${SCRIPT_NAME} --install      Non-interactive desktop install (sudo only for dnf)
   ${SCRIPT_NAME} --skip-packages
                                 Install without dnf (packages already present)
   ${SCRIPT_NAME} --verify       Run install checks only
@@ -91,11 +123,19 @@ Usage:
                                 installed (never pre-existing packages)
   ${SCRIPT_NAME} --reset-dock   On install, rebuild Plank pins from GNOME
                                 favorite-apps (default: keep an existing dock)
-
+  ${SCRIPT_NAME} --xp-login     Optional: install the WelcomeXP LightDM login
+                                screen (sudo; does not restart the running DM)
+  ${SCRIPT_NAME} --xp-login --dry-run
+                                Print the WelcomeXP install plan, change nothing
+  ${SCRIPT_NAME} --xp-login-revert
+                                Switch the login screen back to GDM (sudo;
+                                does not restart the running DM)
+  ${SCRIPT_NAME} --session NAME Set the default session to xfce or gnome (sudo)
   --help                        Show this help
 
 Does not touch GNOME settings. Verification also runs at the end of install
-and after a successful remove.
+and after a successful remove. --xp-login is optional and is not part of
+plain --install.
 EOF
 }
 
@@ -258,6 +298,8 @@ tool_package() {
     xfce4-panel) echo xfce4-panel ;;
     pactl) echo pulseaudio-utils ;;
     coredumpctl) echo systemd ;;
+    xprop) echo xprop ;;
+    efibootmgr) echo efibootmgr ;;
     *) echo "" ;;
   esac
 }
@@ -293,7 +335,7 @@ preflight_deps() {
     done
   fi
   # Helpful, but not fatal if we are only installing packages or already have them.
-  for t in plank xfce4-panel pactl coredumpctl; do
+  for t in plank xfce4-panel pactl coredumpctl xprop efibootmgr; do
     if have "${t}"; then
       printf '  %-24s OK\n' "${t}"
     else
@@ -885,6 +927,267 @@ for name, mon, rate, res in matched:
 PY
 }
 
+# --------------- display layout autostart / XP login / boot check ---------------
+
+install_display_layout_autostart() {
+  local src="${LAYOUT_SRC}"
+  [[ -f "${src}" ]] || die "Missing ${src}"
+  mkdir -p "$(dirname "${LAYOUT_BIN}")" "$(dirname "${LAYOUT_DESKTOP}")" "$(dirname "${LAYOUT_PROFILE}")"
+  install -m 0755 "${src}" "${LAYOUT_BIN}"
+  log "Installing login-time display layout helper at ${LAYOUT_BIN}"
+  if ! python3 "${LAYOUT_BIN}" --write-profile "${LAYOUT_PROFILE}"; then
+    warn "Could not write ${LAYOUT_PROFILE}; the helper will derive the layout at login from monitors.xml or the XFCE profile"
+  else
+    log "Wrote EDID layout profile ${LAYOUT_PROFILE}"
+  fi
+  cat > "${LAYOUT_DESKTOP}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Apply XFCE display layout
+Comment=Re-apply the saved display layout by EDID and keep the top panel on the primary monitor
+Exec=${LAYOUT_BIN}
+Icon=video-display
+Terminal=false
+Categories=Utility;
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=1
+EOF
+  log "Installed XFCE autostart ${LAYOUT_DESKTOP}"
+}
+
+xp_login_is_installed() {
+  [[ -f "${XP_LOGIN_MARKER}" || -f "${XP_LOGIN_DROPIN}" ]]
+}
+
+run_xp_login_script() {
+  [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]] || die "Missing ${XP_LOGIN_SCRIPT}"
+  chmod +x "${XP_LOGIN_SCRIPT}" 2>/dev/null || true
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    bash "${XP_LOGIN_SCRIPT}" --dry-run "$@"
+    return $?
+  fi
+  sudo bash "${XP_LOGIN_SCRIPT}" "$@"
+}
+
+cmd_xp_login() {
+  log "Optional WelcomeXP login screen (LightDM + nody-greeter). The running display manager is not restarted."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    run_xp_login_script --install
+    return $?
+  fi
+  run_xp_login_script --install
+  mkdir -p "${BACKUP_ROOT}"
+  printf '%s\n' "$(timestamp_now)" > "${XP_LOGIN_MARKER}"
+  log "WelcomeXP install finished. Reboot when you are ready to use it."
+  log "If the login screen fails: Ctrl+Alt+F3, then: sudo ${XP_LOGIN_SCRIPT} --revert && sudo reboot"
+}
+
+cmd_xp_login_revert() {
+  if ! xp_login_is_installed && [[ "${DRY_RUN}" -eq 0 ]]; then
+    log "WelcomeXP login does not appear to be installed; nothing to revert"
+    return 0
+  fi
+  log "Reverting the WelcomeXP login screen to GDM. The running display manager is not restarted."
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] sudo %s --revert\n' "${XP_LOGIN_SCRIPT}"
+    if [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]]; then
+      bash "${XP_LOGIN_SCRIPT}" --revert --dry-run || bash "${XP_LOGIN_SCRIPT}" --dry-run --revert || true
+    fi
+    return 0
+  fi
+  run_xp_login_script --revert
+  rm -f "${XP_LOGIN_MARKER}"
+}
+
+cmd_session() {
+  [[ -n "${SESSION_NAME}" ]] || die "--session needs xfce or gnome"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] sudo %s --session %s\n' "${XP_LOGIN_SCRIPT}" "${SESSION_NAME}"
+    return 0
+  fi
+  run_xp_login_script --session "${SESSION_NAME}"
+}
+
+remove_display_layout_autostart() {
+  remove_path "${LAYOUT_BIN}"
+  remove_path "${LAYOUT_DESKTOP}"
+  remove_path "${LAYOUT_PROFILE}"
+}
+
+remove_xp_login_if_installed() {
+  if ! xp_login_is_installed; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      printf '  [dry-run] skip XP login revert (not installed by this script / no %s)\n' "${XP_LOGIN_DROPIN}"
+    fi
+    return 0
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] sudo %s --revert   (restore GDM; does not restart the running DM)\n' "${XP_LOGIN_SCRIPT}"
+    printf '  [dry-run] delete %s\n' "${XP_LOGIN_MARKER}"
+    return 0
+  fi
+  log "WelcomeXP login was installed; reverting to GDM"
+  run_xp_login_script --revert || warn "Could not revert WelcomeXP login; you can run: sudo ${XP_LOGIN_SCRIPT} --revert"
+  rm -f "${XP_LOGIN_MARKER}"
+}
+
+pass_warn() {
+  local name="$1" detail="$2"
+  printf '  %-40s WARN  %s\n' "${name}" "${detail}"
+}
+
+verify_primary_and_panel() {
+  local primary_line primary_name primary_geom out_name detail
+  if ! have xrandr; then
+    pass_fail "panel output Primary / xrandr primary" 0 "xrandr not available"
+    pass_fail "panel on primary monitor" 0 "xrandr not available"
+    return
+  fi
+  primary_line="$(xrandr --current 2>/dev/null | awk '/ connected/ && / primary / {print; exit}')"
+  if [[ -z "${primary_line}" ]]; then
+    pass_fail "panel output Primary / xrandr primary" 0 "no xrandr output is primary"
+    pass_fail "panel on primary monitor" 0 "no primary xrandr output"
+    return
+  fi
+  primary_name="$(awk '{print $1}' <<<"${primary_line}")"
+  primary_geom="$(grep -oE '[0-9]+x[0-9]+[+][0-9]+[+][0-9]+' <<<"${primary_line}" | head -1)"
+  out_name=""
+  if xfconf_ok; then
+    out_name="$(xfconf-query -c xfce4-panel -p /panels/panel-1/output-name 2>/dev/null || true)"
+  fi
+  if [[ "${out_name}" == "Primary" ]]; then
+    pass_fail "panel output Primary / xrandr primary" 1 "panel output-name=Primary, xrandr primary=${primary_name} ${primary_geom}"
+  elif [[ -n "${out_name}" && "${out_name}" == "${primary_name}" ]]; then
+    pass_fail "panel output Primary / xrandr primary" 1 "panel output-name=${out_name} matches xrandr primary"
+  elif [[ -z "${out_name}" ]]; then
+    pass_fail "panel output Primary / xrandr primary" 0 "xrandr primary=${primary_name}, but panel output-name could not be read"
+  else
+    pass_fail "panel output Primary / xrandr primary" 0 "panel output-name=${out_name}, xrandr primary=${primary_name}"
+  fi
+
+  detail="$(PRIMARY_GEOM="${primary_geom}" python3 - <<'PY'
+import os, re, subprocess, sys
+geom = os.environ.get("PRIMARY_GEOM") or ""
+m = re.match(r"(\d+)x(\d+)\+(\d+)\+(\d+)$", geom)
+if not m:
+    print("fail: could not parse primary geometry")
+    sys.exit(0)
+pw, ph, px, py = map(int, m.groups())
+try:
+    raw = subprocess.check_output(["xprop", "-root", "_NET_CLIENT_LIST"], text=True, errors="replace")
+except (subprocess.CalledProcessError, FileNotFoundError):
+    print("skip: xprop not available")
+    sys.exit(0)
+ids = re.findall(r"0x[0-9a-fA-F]+", raw)
+for hid in ids:
+    try:
+        info = subprocess.check_output(["xprop", "-id", hid], text=True, errors="replace")
+    except subprocess.CalledProcessError:
+        continue
+    if 'WM_CLASS(STRING) = "xfce4-panel"' not in info and "Xfce4-panel" not in info:
+        continue
+    sm = re.search(r"_NET_WM_STRUT_PARTIAL\(CARDINAL\) = ([0-9, ]+)", info)
+    if not sm:
+        print("skip: panel strut not readable")
+        sys.exit(0)
+    vals = [int(x.strip()) for x in sm.group(1).split(",")]
+    if len(vals) < 10:
+        print("skip: panel strut too short")
+        sys.exit(0)
+    start, end = vals[8], vals[9]
+    if start < px or end < px + pw - 1 or start > px:
+        print(f"fail: panel strut {start}-{end} is not on primary {px}-{px+pw-1}")
+    else:
+        print(f"ok: panel strut {start}-{end} on primary {px}-{px+pw-1}")
+    sys.exit(0)
+print("skip: xfce4-panel window not found")
+PY
+)"
+  if [[ "${detail}" == ok:* ]]; then
+    pass_fail "panel on primary monitor" 1 "${detail#ok: }"
+  elif [[ "${detail}" == fail:* ]]; then
+    pass_fail "panel on primary monitor" 0 "${detail#fail: }"
+  elif pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+    pass_fail "panel on primary monitor" 1 "xfce4-panel running; ${detail:-strut not readable}"
+  else
+    pass_fail "panel on primary monitor" 0 "${detail:-panel not running}"
+  fi
+}
+
+verify_boot_order() {
+  local out first rest suggested first_kind line id desc
+  local -a order=() fedora_ids=() other_ids=()
+  local -A kind=()
+  if ! have efibootmgr; then
+    pass_fail "UEFI boot order" 1 "efibootmgr not installed (skipped)"
+    return
+  fi
+  out="$(efibootmgr 2>/dev/null || true)"
+  if [[ -z "${out}" ]] || ! grep -q '^BootOrder:' <<<"${out}"; then
+    pass_fail "UEFI boot order" 1 "efibootmgr returned no BootOrder (not EFI or no permission; skipped)"
+    return
+  fi
+  rest="$(awk -F': ' '/^BootOrder:/{print $2; exit}' <<<"${out}")"
+  first="${rest%%,*}"
+  first="${first// /}"
+  if [[ -z "${first}" ]]; then
+    pass_warn "UEFI boot order" "BootOrder is empty"
+    return
+  fi
+  while IFS= read -r line; do
+    [[ "${line}" =~ ^Boot([0-9A-Fa-f]{4}) ]] || continue
+    id="${BASH_REMATCH[1]}"
+    if [[ "${line}" == *BBS\(* ]]; then
+      kind["${id}"]="bbs"
+    elif [[ "${line}" == *[Ff][Ee][Dd][Oo][Rr][Aa]* ]] || [[ "${line}" == *EFI\\FEDORA* ]] || [[ "${line}" == *EFI/FEDORA* ]]; then
+      kind["${id}"]="fedora-uefi"
+    else
+      kind["${id}"]="other"
+    fi
+  done <<<"${out}"
+
+  IFS=',' read -r -a order <<<"${rest}"
+  for id in "${order[@]}"; do
+    id="${id// /}"
+    if [[ "${kind[$id]:-}" == "fedora-uefi" ]]; then
+      fedora_ids+=("${id}")
+    else
+      other_ids+=("${id}")
+    fi
+  done
+  for id in "${!kind[@]}"; do
+    if [[ "${kind[$id]}" == "fedora-uefi" ]]; then
+      local already=0 f
+      for f in "${fedora_ids[@]+"${fedora_ids[@]}"}"; do
+        [[ "${f}" == "${id}" ]] && already=1
+      done
+      if [[ "${already}" -eq 0 ]]; then
+        fedora_ids+=("${id}")
+      fi
+    fi
+  done
+
+  first_kind="${kind[$first]:-unknown}"
+  if [[ "${first_kind}" == "fedora-uefi" ]]; then
+    pass_fail "UEFI boot order" 1 "BootOrder starts with Fedora UEFI Boot${first}"
+    return
+  fi
+
+  if ((${#fedora_ids[@]})); then
+    local ids_join=( "${fedora_ids[@]}" "${other_ids[@]}" )
+    suggested="$(IFS=,; echo "${ids_join[*]}")"
+  else
+    suggested="${rest}"
+  fi
+  if [[ "${first_kind}" == "bbs" ]]; then
+    pass_warn "UEFI boot order" "first entry Boot${first} is a legacy BBS device. The 'no boot drive' issue is firmware-side (try disabling BIOS Fast Boot). Boot order is never changed automatically. Suggested: sudo efibootmgr -o ${suggested}"
+  else
+    line="$(grep -E "^Boot${first}" <<<"${out}" | head -1 | tr '\t' ' ' | cut -c1-90)"
+    pass_warn "UEFI boot order" "first entry Boot${first} is not a UEFI Fedora entry (${line}). Never changed automatically. Suggested: sudo efibootmgr -o ${suggested}"
+  fi
+}
+
 # --------------- Plank ---------------
 
 find_desktop_file() {
@@ -1296,6 +1599,23 @@ cmd_verify_removed() {
     pass_fail "xfce4-panel (session not XFCE)" 1 "skipped"
   fi
 
+  if [[ -e "${LAYOUT_BIN}" || -e "${LAYOUT_DESKTOP}" || -e "${LAYOUT_PROFILE}" ]]; then
+    pass_fail "display layout autostart removed" 0 "still present"
+  else
+    pass_fail "display layout autostart removed" 1 "absent"
+  fi
+
+  if [[ -e "${XP_LOGIN_MARKER}" ]]; then
+    pass_fail "XP login marker removed" 0 "${XP_LOGIN_MARKER} still exists"
+  else
+    pass_fail "XP login marker removed" 1 "absent"
+  fi
+  if [[ -e "${XP_LOGIN_DROPIN}" ]]; then
+    pass_fail "XP login drop-in removed" 0 "${XP_LOGIN_DROPIN} still present (GDM revert may not have run)"
+  else
+    pass_fail "XP login drop-in removed" 1 "absent"
+  fi
+
   printf '%s\n' '------------------------'
   if [[ "${FAILS}" -eq 0 ]]; then
     printf 'RESULT: ALL REMOVE CHECKS PASSED\n'
@@ -1368,6 +1688,9 @@ cmd_remove() {
   else
     remove_path "${PLANK_AUTOSTART}"
   fi
+
+  remove_display_layout_autostart
+  remove_xp_login_if_installed
 
   remove_path "${CACHE_DIR}"
 
@@ -1583,6 +1906,9 @@ cmd_verify() {
   fi
   pass_fail "no xfce/plank coredumps" "${ok}" "${detail}"
 
+  verify_primary_and_panel
+  verify_boot_order
+
   printf '%s\n' '------------'
   if [[ "${FAILS}" -eq 0 ]]; then
     printf 'RESULT: ALL CHECKS PASSED\n'
@@ -1617,6 +1943,7 @@ cmd_install() {
   apply_panel
   apply_plank
   apply_displays_from_monitors_xml
+  install_display_layout_autostart
   if xfce_session_live; then
     thunar -q >/dev/null 2>&1 || true
     ensure_panel_running || warn "panel is not running"
@@ -1637,15 +1964,19 @@ show_menu() {
     '  1) Install' \
     '  2) Verify' \
     '  3) Remove' \
-    '  4) Quit' \
+    '  4) Install XP Welcome login screen' \
+    '  5) Revert XP login to GDM' \
+    '  6) Quit' \
     ''
-  printf 'Select [1-4]: '
-  IFS= read -r choice || choice=4
+  printf 'Select [1-6]: '
+  IFS= read -r choice || choice=6
   case "${choice}" in
     1) DO_INSTALL=1 ;;
     2) VERIFY_ONLY=1 ;;
     3) DO_UNINSTALL=1 ;;
-    4|q|Q|"") log "Quit"; exit 0 ;;
+    4) DO_XP_LOGIN=1 ;;
+    5) DO_XP_LOGIN_REVERT=1 ;;
+    6|q|Q|"") log "Quit"; exit 0 ;;
     *) die "Invalid choice: ${choice}" ;;
   esac
 }
@@ -1668,15 +1999,24 @@ else
       --dry-run)        DRY_RUN=1; shift ;;
       --purge-packages) PURGE_PACKAGES=1; shift ;;
       --reset-dock)     RESET_DOCK=1; shift ;;
+      --xp-login)       DO_XP_LOGIN=1; shift ;;
+      --xp-login-revert) DO_XP_LOGIN_REVERT=1; shift ;;
+      --session)
+        DO_SESSION=1
+        shift
+        [[ $# -gt 0 ]] || die "--session needs xfce or gnome"
+        SESSION_NAME="$1"
+        shift
+        ;;
       -h|--help)        usage; exit 0 ;;
       *)                usage; die "Unknown option: $1" ;;
     esac
   done
 fi
 
-# --dry-run / --purge-packages only make sense with remove.
-if [[ "${DRY_RUN}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
-  die "--dry-run can only be used with --remove"
+# --dry-run is allowed with --remove, --xp-login, or --xp-login-revert.
+if [[ "${DRY_RUN}" -eq 1 && "${DO_UNINSTALL}" -eq 0 && "${DO_XP_LOGIN}" -eq 0 && "${DO_XP_LOGIN_REVERT}" -eq 0 && "${DO_SESSION}" -eq 0 ]]; then
+  die "--dry-run can only be used with --remove, --xp-login, or --xp-login-revert"
 fi
 if [[ "${PURGE_PACKAGES}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
   die "--purge-packages can only be used with --remove"
@@ -1686,6 +2026,10 @@ actions=0
 [[ "${DO_INSTALL}" -eq 1 ]] && actions=$((actions + 1))
 [[ "${VERIFY_ONLY}" -eq 1 ]] && actions=$((actions + 1))
 [[ "${DO_UNINSTALL}" -eq 1 ]] && actions=$((actions + 1))
+# --xp-login may be combined with --install; --session may be combined with --xp-login.
+if [[ "${DO_XP_LOGIN_REVERT}" -eq 1 && ( "${DO_INSTALL}" -eq 1 || "${DO_XP_LOGIN}" -eq 1 || "${DO_UNINSTALL}" -eq 1 ) ]]; then
+  die "--xp-login-revert cannot be combined with --install, --xp-login, or --remove"
+fi
 if [[ "${actions}" -gt 1 ]]; then
   die "Use only one of --install, --verify, or --remove"
 fi
@@ -1694,10 +2038,33 @@ if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
   cmd_remove
   exit $?
 fi
+if [[ "${DO_XP_LOGIN_REVERT}" -eq 1 ]]; then
+  cmd_xp_login_revert
+  exit $?
+fi
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
   cmd_verify
   exit $?
 fi
-# --install, --skip-packages, or menu option 1
-cmd_install
-exit $?
+if [[ "${DO_INSTALL}" -eq 1 ]]; then
+  cmd_install
+  rc=$?
+  if [[ "${DO_XP_LOGIN}" -eq 1 && "${rc}" -eq 0 ]]; then
+    cmd_xp_login || rc=$?
+  fi
+  exit "${rc}"
+fi
+if [[ "${DO_XP_LOGIN}" -eq 1 ]]; then
+  cmd_xp_login
+  rc=$?
+  if [[ "${DO_SESSION}" -eq 1 && "${rc}" -eq 0 ]]; then
+    cmd_session || rc=$?
+  fi
+  exit "${rc}"
+fi
+if [[ "${DO_SESSION}" -eq 1 ]]; then
+  cmd_session
+  exit $?
+fi
+# menu option 1 (DO_INSTALL already handled) — should not reach here
+die "No action selected. Use --install, --verify, --remove, --xp-login, or --help."

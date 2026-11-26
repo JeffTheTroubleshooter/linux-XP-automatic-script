@@ -3,6 +3,8 @@
 *.swo
 .DS_Store
 *.zip
+*.ttf
+*.TTF
 .cache/
 __pycache__/
 *.log
