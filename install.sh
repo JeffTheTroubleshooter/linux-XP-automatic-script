@@ -4,7 +4,7 @@
 # Does not change GNOME settings.
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
@@ -63,8 +63,20 @@ RESET_DOCK=0
 VERIFY_ONLY=0
 DRY_RUN=0
 PURGE_PACKAGES=0
+ASSUME_YES=0
 INSTALL_START=""
 FAILS=0
+# Selected by the install / remove prompts (1 = yes).
+DO_STEP_PACKAGES=0
+DO_STEP_THEME=0
+DO_STEP_THUNAR=0
+DO_STEP_PLANK=0
+DO_STEP_PANEL=0
+DO_STEP_DISPLAY=0
+DO_STEP_XP_LOGIN=0
+DO_STEP_PURGE=0
+DO_STEP_LOGIN_REVERT=0
+SKIP_XP_LOGIN_PROMPTS=0
 
 # Fedora packages this installer may install. Groups start with @.
 # wmctrl/xdotool are not used and are not installed.
@@ -110,7 +122,7 @@ ${SCRIPT_NAME} ${VERSION} — install, verify, or remove the XFCE XP Luna setup
 
 Usage:
   ${SCRIPT_NAME}                Interactive menu
-  ${SCRIPT_NAME} --install      Non-interactive desktop install (sudo only for dnf)
+  ${SCRIPT_NAME} --install      Desktop install (prompts unless --yes)
   ${SCRIPT_NAME} --skip-packages
                                 Install without dnf (packages already present)
   ${SCRIPT_NAME} --verify       Run install checks only
@@ -131,11 +143,22 @@ Usage:
                                 Switch the login screen back to GDM (sudo;
                                 does not restart the running DM)
   ${SCRIPT_NAME} --session NAME Set the default session to xfce or gnome (sudo)
+  ${SCRIPT_NAME} --dry-run      Show the install (or other action's) plan only
+  ${SCRIPT_NAME} -y, --yes      Answer yes to every prompt (non-interactive)
   --help                        Show this help
 
+Install and remove ask y/N before each step, print a short summary, then
+ask Proceed? [y/N]. Destructive actions (remove, --purge-packages, XP login
+revert, and the optional login-screen install) default to No if you just
+press Enter. --yes answers yes to all of those, including Proceed.
+
+If stdin is not a terminal and you did not pass --yes, the script aborts
+unless answers are piped in. --dry-run still shows the prompts and the
+plan, and changes nothing.
+
 Does not touch GNOME settings. Verification also runs at the end of install
-and after a successful remove. --xp-login is optional and is not part of
-plain --install.
+and after a successful remove. --xp-login is optional; --install will ask
+about it. --verify does not prompt.
 EOF
 }
 
@@ -144,6 +167,104 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+stdin_is_pipe() {
+  [[ -p /dev/fd/0 || -p /proc/self/fd/0 ]]
+}
+
+# Prompts are required for install/remove/login changes unless --yes.
+# A real TTY is fine. Piped answers are also fine (for tests and scripts).
+# Anything else (cron, </dev/null) must pass --yes.
+require_prompts_ok() {
+  if [[ "${ASSUME_YES}" -eq 1 || -t 0 ]]; then
+    return 0
+  fi
+  if stdin_is_pipe; then
+    return 0
+  fi
+  die "stdin is not a terminal. Re-run in a terminal, pipe y/n answers, or pass --yes."
+}
+
+# confirm "Question" y|n
+# y = default Yes [Y/n], n = default No [y/N].
+# --yes always answers yes (including destructive confirms and Proceed).
+# Returns 0 for yes, 1 for no.
+confirm() {
+  local prompt="$1" default="${2:-n}" reply hint
+  if [[ "${default}" == y ]]; then
+    hint="[Y/n]"
+  else
+    hint="[y/N]"
+  fi
+  if [[ "${ASSUME_YES}" -eq 1 ]]; then
+    printf '%s %s y  (--yes)\n' "${prompt}" "${hint}"
+    return 0
+  fi
+  while true; do
+    printf '%s %s ' "${prompt}" "${hint}"
+    if ! IFS= read -r reply; then
+      reply=""
+    fi
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    if [[ -z "${reply}" ]]; then
+      if [[ "${default}" == y ]]; then
+        return 0
+      fi
+      return 1
+    fi
+    case "${reply}" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      *) printf 'Please answer y or n.\n' ;;
+    esac
+  done
+}
+
+confirm_proceed() {
+  printf '\n'
+  if confirm "Proceed?" n; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "Dry run — no changes will be made"
+    fi
+    return 0
+  fi
+  log "Cancelled. Nothing was changed."
+  return 1
+}
+
+print_plan_lines() {
+  local line
+  if ! ((${#})); then
+    printf '  (none)\n'
+    return 0
+  fi
+  for line in "$@"; do
+    printf '  - %s\n' "${line}"
+  done
+}
+
+xp_login_warning() {
+  cat <<'EOF'
+
+WARNING: The XP Welcome login screen replaces GDM with LightDM for the next
+boot. That is the login screen for every session, including GNOME. GNOME
+itself stays installed, but you will not get the GDM login screen until you
+revert.
+
+This does not restart the running display manager. Reboot when you are ready.
+
+If the login screen fails after reboot:
+  1. Press Ctrl+Alt+F3 and log in
+  2. sudo ./install.sh --xp-login-revert
+     or: sudo ./setup-xp-login.sh --revert
+  3. sudo reboot
+
+Raw fallback:
+  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+
+EOF
+}
 
 timestamp_now() { date --iso-8601=seconds; }
 
@@ -971,12 +1092,27 @@ run_xp_login_script() {
 }
 
 cmd_xp_login() {
-  log "Optional WelcomeXP login screen (LightDM + nody-greeter). The running display manager is not restarted."
+  local -a plan=()
+  if [[ "${SKIP_XP_LOGIN_PROMPTS}" -eq 0 ]]; then
+    require_prompts_ok
+    log "Optional WelcomeXP login screen (LightDM + nody-greeter)."
+    xp_login_warning
+    if ! confirm "Install the XP Welcome login screen? This replaces GDM for XFCE and GNOME until you revert." n; then
+      log "Cancelled. Nothing was changed."
+      return 0
+    fi
+    plan+=("Install LightDM + nody-greeter + WelcomeXP and enable LightDM for the next boot")
+    printf '%s\n' '' 'Summary of chosen steps:'
+    print_plan_lines "${plan[@]}"
+    confirm_proceed || return 0
+  else
+    log "Optional WelcomeXP login screen (LightDM + nody-greeter). The running display manager is not restarted."
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    run_xp_login_script --install
+    run_xp_login_script --yes --install
     return $?
   fi
-  run_xp_login_script --install
+  run_xp_login_script --yes --install
   mkdir -p "${BACKUP_ROOT}"
   printf '%s\n' "$(timestamp_now)" > "${XP_LOGIN_MARKER}"
   log "WelcomeXP install finished. Reboot when you are ready to use it."
@@ -984,19 +1120,29 @@ cmd_xp_login() {
 }
 
 cmd_xp_login_revert() {
+  local -a plan=()
   if ! xp_login_is_installed && [[ "${DRY_RUN}" -eq 0 ]]; then
     log "WelcomeXP login does not appear to be installed; nothing to revert"
     return 0
   fi
+  require_prompts_ok
   log "Reverting the WelcomeXP login screen to GDM. The running display manager is not restarted."
+  if ! confirm "Revert the XP Welcome login screen to GDM?" n; then
+    log "Cancelled. Nothing was changed."
+    return 0
+  fi
+  plan+=("Disable LightDM, enable GDM for the next boot, and restore backed-up login configs")
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || return 0
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '  [dry-run] sudo %s --revert\n' "${XP_LOGIN_SCRIPT}"
     if [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]]; then
-      bash "${XP_LOGIN_SCRIPT}" --revert --dry-run || bash "${XP_LOGIN_SCRIPT}" --dry-run --revert || true
+      bash "${XP_LOGIN_SCRIPT}" --yes --revert --dry-run || bash "${XP_LOGIN_SCRIPT}" --yes --dry-run --revert || true
     fi
     return 0
   fi
-  run_xp_login_script --revert
+  run_xp_login_script --yes --revert
   rm -f "${XP_LOGIN_MARKER}"
 }
 
@@ -1627,6 +1773,37 @@ cmd_verify_removed() {
 
 cmd_remove() {
   local src=""
+  local -a plan=()
+  require_prompts_ok
+
+  printf '%s\n' '' 'Remove reverts themes, icons, the Thunar folder icon, Plank, the panel, and the display-layout autostart.'
+  printf '%s\n' 'GNOME settings are not touched.'
+  if ! confirm "Revert the XP Luna desktop changes?" n; then
+    log "Cancelled. Nothing was changed."
+    return 0
+  fi
+  plan+=("Revert XP Luna desktop changes (themes, icons, Thunar, Plank, panel, layout helper)")
+
+  if [[ "${PURGE_PACKAGES}" -eq 1 ]]; then
+    if confirm "Also sudo dnf remove packages this script installed (never pre-existing packages)?" n; then
+      DO_STEP_PURGE=1
+      plan+=("sudo dnf remove packages listed in the install-time manifest")
+    else
+      PURGE_PACKAGES=0
+    fi
+  fi
+  if xp_login_is_installed; then
+    xp_login_warning
+    if confirm "Also revert the XP Welcome login screen to GDM? (does not restart the running display manager)" n; then
+      DO_STEP_LOGIN_REVERT=1
+      plan+=("Revert the XP Welcome login screen to GDM (next boot)")
+    fi
+  fi
+
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || return 0
+
   if src="$(remove_backup_source)"; then
     log "Remove will restore XFCE config from ${src}"
   else
@@ -1690,7 +1867,11 @@ cmd_remove() {
   fi
 
   remove_display_layout_autostart
-  remove_xp_login_if_installed
+  if [[ "${DO_STEP_LOGIN_REVERT}" -eq 1 ]]; then
+    remove_xp_login_if_installed
+  elif [[ "${DRY_RUN}" -eq 1 ]] && xp_login_is_installed; then
+    printf '  [dry-run] leave the XP Welcome login screen as it is (you said no to the GDM revert)\n'
+  fi
 
   remove_path "${CACHE_DIR}"
 
@@ -1921,32 +2102,125 @@ cmd_verify() {
 # --------------- install ---------------
 
 cmd_install() {
+  local -a plan=()
+  require_prompts_ok
+
+  printf '%s\n' '' "Install steps — press Enter for the default."
+  if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
+    if confirm "Install required Fedora packages with dnf (sudo)?" y; then
+      DO_STEP_PACKAGES=1
+    fi
+  else
+    log "Package install already skipped (--skip-packages)"
+  fi
+  if confirm "Install the XP Luna theme and icons?" y; then
+    DO_STEP_THEME=1
+  fi
+  if confirm "Set the Thunar folder icon to the XP yellow folder?" y; then
+    DO_STEP_THUNAR=1
+  fi
+  if confirm "Set up the Plank dock and pinned apps?" y; then
+    DO_STEP_PLANK=1
+  fi
+  if confirm "Apply the GNOME-like top panel layout and plugins?" y; then
+    DO_STEP_PANEL=1
+  fi
+  if confirm "Install the login-time display-layout autostart (keeps the top panel on the primary monitor)?" y; then
+    DO_STEP_DISPLAY=1
+  fi
+  if [[ "${DO_XP_LOGIN}" -eq 1 ]]; then
+    xp_login_warning
+    if confirm "Install the XP Welcome login screen? This replaces GDM for XFCE and GNOME until you revert." n; then
+      DO_STEP_XP_LOGIN=1
+    else
+      DO_XP_LOGIN=0
+    fi
+  else
+    xp_login_warning
+    if confirm "Optional: also install the XP Welcome login screen? This replaces GDM for XFCE and GNOME until you revert." n; then
+      DO_STEP_XP_LOGIN=1
+      DO_XP_LOGIN=1
+    fi
+  fi
+
+  [[ "${DO_STEP_PACKAGES}" -eq 1 ]] && plan+=("Install required Fedora packages with dnf (sudo)")
+  [[ "${SKIP_PACKAGES}" -eq 1 ]] && plan+=("Skip dnf (--skip-packages)")
+  [[ "${DO_STEP_THEME}" -eq 1 ]] && plan+=("Install the XP Luna theme and icons")
+  [[ "${DO_STEP_THUNAR}" -eq 1 ]] && plan+=("Set the Thunar folder icon to the XP yellow folder")
+  [[ "${DO_STEP_PLANK}" -eq 1 ]] && plan+=("Set up the Plank dock and pinned apps")
+  [[ "${DO_STEP_PANEL}" -eq 1 ]] && plan+=("Apply the GNOME-like top panel layout and plugins")
+  [[ "${DO_STEP_DISPLAY}" -eq 1 ]] && plan+=("Install the login-time display-layout autostart")
+  [[ "${DO_STEP_XP_LOGIN}" -eq 1 ]] && plan+=("Install the XP Welcome login screen (replaces GDM on next boot)")
+
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  if [[ "${#plan[@]}" -eq 0 ]]; then
+    log "No steps selected. Nothing to do."
+    return 0
+  fi
+  confirm_proceed || return 0
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '%s\n' '' 'Install dry-run (no changes will be made)' '----------------------------------------'
+    local line
+    for line in "${plan[@]}"; do
+      printf '  [dry-run] %s\n' "${line}"
+    done
+    if [[ "${DO_STEP_XP_LOGIN}" -eq 1 ]]; then
+      SKIP_XP_LOGIN_PROMPTS=1
+      cmd_xp_login
+    fi
+    printf '%s\n' '----------------------------------------' 'Dry-run complete. Nothing was changed.'
+    return 0
+  fi
+
   if ! preflight_deps; then
     die "Preflight failed. Install the missing packages (or fix PATH) and re-run."
   fi
   record_install_start
   backup_xfce_config
-  if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
+  if [[ "${DO_STEP_PACKAGES}" -eq 1 ]]; then
     install_packages
-  else
-    log "Skipping package install (--skip-packages)"
+  elif [[ "${SKIP_PACKAGES}" -eq 1 ]]; then
     if [[ ! -f "${PKG_MANIFEST}" ]]; then
       mkdir -p "${BACKUP_ROOT}"
       : > "${PKG_MANIFEST}"
     fi
   fi
-  download_zips
-  install_themes
-  install_folder_override
-  install_thunar_launcher
-  apply_appearance
-  apply_panel
-  apply_plank
-  apply_displays_from_monitors_xml
-  install_display_layout_autostart
+  if [[ "${DO_STEP_THEME}" -eq 1 ]]; then
+    download_zips
+    install_themes
+    apply_appearance
+  fi
+  if [[ "${DO_STEP_THUNAR}" -eq 1 ]]; then
+    if [[ "${DO_STEP_THEME}" -eq 0 ]]; then
+      download_zips
+      install_themes
+    fi
+    install_folder_override
+    install_thunar_launcher
+  fi
+  if [[ "${DO_STEP_PANEL}" -eq 1 ]]; then
+    apply_panel
+  fi
+  if [[ "${DO_STEP_PLANK}" -eq 1 ]]; then
+    apply_plank
+  fi
+  if [[ "${DO_STEP_DISPLAY}" -eq 1 ]]; then
+    apply_displays_from_monitors_xml
+    install_display_layout_autostart
+  fi
   if xfce_session_live; then
-    thunar -q >/dev/null 2>&1 || true
-    ensure_panel_running || warn "panel is not running"
+    if [[ "${DO_STEP_THUNAR}" -eq 1 ]]; then
+      thunar -q >/dev/null 2>&1 || true
+    fi
+    if [[ "${DO_STEP_PANEL}" -eq 1 || "${DO_STEP_DISPLAY}" -eq 1 ]]; then
+      ensure_panel_running || warn "panel is not running"
+    fi
+  fi
+  if [[ "${DO_STEP_XP_LOGIN}" -eq 1 ]]; then
+    SKIP_XP_LOGIN_PROMPTS=1
+    cmd_xp_login
   fi
   log "Install finished; running verification"
   cmd_verify
@@ -1997,6 +2271,7 @@ else
       --verify)         VERIFY_ONLY=1; shift ;;
       --remove|--uninstall) DO_UNINSTALL=1; shift ;;
       --dry-run)        DRY_RUN=1; shift ;;
+      -y|--yes)         ASSUME_YES=1; shift ;;
       --purge-packages) PURGE_PACKAGES=1; shift ;;
       --reset-dock)     RESET_DOCK=1; shift ;;
       --xp-login)       DO_XP_LOGIN=1; shift ;;
@@ -2014,9 +2289,9 @@ else
   done
 fi
 
-# --dry-run is allowed with --remove, --xp-login, or --xp-login-revert.
-if [[ "${DRY_RUN}" -eq 1 && "${DO_UNINSTALL}" -eq 0 && "${DO_XP_LOGIN}" -eq 0 && "${DO_XP_LOGIN_REVERT}" -eq 0 && "${DO_SESSION}" -eq 0 ]]; then
-  die "--dry-run can only be used with --remove, --xp-login, or --xp-login-revert"
+# --dry-run with no other action is an install plan (prompts + no changes).
+if [[ "${DRY_RUN}" -eq 1 && "${DO_INSTALL}" -eq 0 && "${DO_UNINSTALL}" -eq 0 && "${DO_XP_LOGIN}" -eq 0 && "${DO_XP_LOGIN_REVERT}" -eq 0 && "${DO_SESSION}" -eq 0 && "${VERIFY_ONLY}" -eq 0 ]]; then
+  DO_INSTALL=1
 fi
 if [[ "${PURGE_PACKAGES}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
   die "--purge-packages can only be used with --remove"
@@ -2048,11 +2323,7 @@ if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
 fi
 if [[ "${DO_INSTALL}" -eq 1 ]]; then
   cmd_install
-  rc=$?
-  if [[ "${DO_XP_LOGIN}" -eq 1 && "${rc}" -eq 0 ]]; then
-    cmd_xp_login || rc=$?
-  fi
-  exit "${rc}"
+  exit $?
 fi
 if [[ "${DO_XP_LOGIN}" -eq 1 ]]; then
   cmd_xp_login

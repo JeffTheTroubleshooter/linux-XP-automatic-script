@@ -37,41 +37,44 @@ With no arguments this opens an interactive menu:
 5. Revert XP login to GDM
 6. Quit
 
-Non-interactive:
+Install, remove, and the login-screen options ask **y/N** before each step, print a short summary, then ask `Proceed? [y/N]`. Theme, dock, panel, and package steps default to Yes if you press Enter. Destructive confirms (remove, `--purge-packages`, login-screen install or revert) default to No.
 
 ```bash
 ./install.sh --install
-./install.sh --skip-packages    # install without dnf
-./install.sh --verify
+./install.sh --install --yes          # no prompts; answer yes to every step
+./install.sh --dry-run                # same prompts, no changes
+./install.sh --skip-packages          # install without dnf
+./install.sh --verify                 # no prompts
 ./install.sh --remove
 ./install.sh --remove --dry-run
 ./install.sh --remove --purge-packages
 ./install.sh --xp-login
 ./install.sh --xp-login --dry-run
 ./install.sh --xp-login-revert
-./install.sh --session xfce     # or gnome
+./install.sh --session xfce           # or gnome
 ```
 
-On Fedora, `--install` asks for your sudo password only for `dnf`. `--xp-login` and `--xp-login-revert` also need sudo. Neither one restarts the running display manager; reboot when you are ready.
+If stdin is not a terminal and you do not pass `--yes`, the script exits instead of hanging, unless you pipe answers in (`printf 'n\n...' | ./install.sh --dry-run`).
+
+On Fedora, `--install` asks for your sudo password only for `dnf` (after you confirm the plan). `--xp-login` and `--xp-login-revert` also need sudo. Neither one restarts the running display manager; reboot when you are ready.
 
 ## Flags
 
 | Flag | Purpose |
 | --- | --- |
-| `--install` | Non-interactive install. |
+| `--install` | Desktop install. Prompts before each step unless `--yes`. |
 | `--skip-packages` | Do not run `dnf`. Use this when the required packages are already installed. Still writes an empty package manifest if none exists. |
-| `--verify` | Run the install verification table only. Auto-fixes known wrong panel plugin-name aliases, and respawns the panel with `setsid -f xfce4-panel` if it is not running. |
-| `--remove` | Revert everything this script added (see [Remove](#remove)). |
+| `--verify` | Run the install verification table only (no prompts). Auto-fixes known wrong panel plugin-name aliases, and respawns the panel with `setsid -f xfce4-panel` if it is not running. |
+| `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. |
 | `--uninstall` | Same as `--remove`. |
-| `--dry-run` | With `--remove`, `--xp-login`, or `--xp-login-revert`: print what would happen, and change nothing. |
-| `--purge-packages` | With `--remove` only: `sudo dnf remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. |
+| `--dry-run` | Show the prompts and the plan for install (the default), `--remove`, `--xp-login`, or `--xp-login-revert`, and change nothing. |
+| `-y`, `--yes` | Answer yes to every prompt, including Proceed and destructive confirms. Use this for non-interactive runs. |
+| `--purge-packages` | With `--remove` only: `sudo dnf remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
-| `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). |
-| `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. |
+| `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). Warns that this replaces GDM for GNOME too. |
+| `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. Confirms first; default is No. |
 | `--session NAME` | Set the default session to `xfce` or `gnome` (AccountsService). Needs sudo. |
 | `--help` | Show usage. |
-
-`--dry-run` can also be used with `--xp-login` or `--xp-login-revert`.
 
 Verification also runs automatically at the end of every desktop install. A post-remove verification table runs after a real `--remove`.
 

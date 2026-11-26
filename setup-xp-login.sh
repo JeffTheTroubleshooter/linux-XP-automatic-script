@@ -3,7 +3,7 @@
 # Does not restart the running display manager. Reboot after install or revert.
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -81,8 +81,14 @@ DO_BUILD=0
 DO_SESSION=0
 DRY_RUN=0
 PURGE=0
+ASSUME_YES=0
 SESSION_NAME=""
 FAILS=0
+DO_STEP_PACKAGES=1
+DO_STEP_FETCH=1
+DO_STEP_FONTS=1
+DO_STEP_BUILD=1
+DO_STEP_ENABLE=1
 
 usage() {
   cat <<EOF
@@ -98,12 +104,21 @@ Usage:
   ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
   ${SCRIPT_NAME} --session NAME  Set the user's default session to xfce or gnome
   ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
+  ${SCRIPT_NAME} -y, --yes       Answer yes to every prompt (non-interactive)
 
 Clones WelcomeXP ${WELCOMEXP_TAG} and nody-greeter ${NODY_TAG} at install
 time if they are not already in the work directory (${BASE_DIR} by default).
 Optional Tahoma fonts are copied from a local Proton/Wine fonts folder when
 found; they are never bundled with this script. Microsoft font binaries are
 not downloaded.
+
+Install and revert ask y/N before each step, print a short summary, then
+ask Proceed? [y/N]. Enabling LightDM and reverting to GDM default to No
+if you just press Enter. --yes answers yes to all prompts, including Proceed.
+
+If stdin is not a terminal and you did not pass --yes, the script aborts
+unless answers are piped in. --dry-run still shows the prompts and the
+plan, and changes nothing. --verify does not prompt.
 
 This script never restarts the running display manager.
 After install or revert, reboot when you are ready.
@@ -119,6 +134,96 @@ EOF
 info() { printf '%s\n' "-> $*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+stdin_is_pipe() {
+  [ -p /dev/fd/0 ] || [ -p /proc/self/fd/0 ]
+}
+
+require_prompts_ok() {
+  if [ "$ASSUME_YES" -eq 1 ] || [ -t 0 ]; then
+    return 0
+  fi
+  if stdin_is_pipe; then
+    return 0
+  fi
+  die "stdin is not a terminal. Re-run in a terminal, pipe y/n answers, or pass --yes."
+}
+
+# confirm "Question" y|n
+confirm() {
+  local prompt="$1" default="${2:-n}" reply hint
+  if [ "$default" = y ]; then
+    hint="[Y/n]"
+  else
+    hint="[y/N]"
+  fi
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    printf '%s %s y  (--yes)\n' "$prompt" "$hint"
+    return 0
+  fi
+  while true; do
+    printf '%s %s ' "$prompt" "$hint"
+    if ! IFS= read -r reply; then
+      reply=""
+    fi
+    reply="${reply#"${reply%%[![:space:]]*}"}"
+    reply="${reply%"${reply##*[![:space:]]}"}"
+    if [ -z "$reply" ]; then
+      [ "$default" = y ] && return 0
+      return 1
+    fi
+    case "$reply" in
+      y|Y|yes|YES) return 0 ;;
+      n|N|no|NO) return 1 ;;
+      *) printf 'Please answer y or n.\n' ;;
+    esac
+  done
+}
+
+confirm_proceed() {
+  printf '\n'
+  if confirm "Proceed?" n; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      info "Dry run — no changes will be made"
+    fi
+    return 0
+  fi
+  info "Cancelled. Nothing was changed."
+  return 1
+}
+
+print_plan_lines() {
+  if [ "$#" -eq 0 ]; then
+    printf '  (none)\n'
+    return 0
+  fi
+  local line
+  for line in "$@"; do
+    printf '  - %s\n' "$line"
+  done
+}
+
+xp_login_warning() {
+  cat <<EOF
+
+WARNING: The XP Welcome login screen replaces GDM with LightDM for the next
+boot. That is the login screen for every session, including GNOME. GNOME
+itself stays installed, but you will not get the GDM login screen until you
+revert.
+
+This does not restart the running display manager. Reboot when you are ready.
+
+If the login screen fails after reboot:
+  1. Press Ctrl+Alt+F3 and log in
+  2. sudo ${SCRIPT_PATH} --revert
+  3. sudo reboot
+
+Raw fallback:
+  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+
+EOF
+}
+
 pass() { printf '  PASS  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 
@@ -555,30 +660,47 @@ switch_dm_to_gdm() {
 
 do_install() {
   require_root install
-  fetch_sources
-  copy_welcome_fonts
-  ensure_node18
-  [ -f "${WELCOMEXP_SRC}/index.html" ] || die "WelcomeXP is not at ${WELCOMEXP_SRC}"
-  [ -d "$NODY_SRC" ] || die "nody-greeter is not at ${NODY_SRC}"
-  [ -f "$XFCE_DESKTOP" ] || die "Missing ${XFCE_DESKTOP}"
-  [ -f "$GNOME_DESKTOP" ] || die "Missing ${GNOME_DESKTOP}. GNOME must stay reachable."
-  write_state
-  backup_file /etc/lightdm/lightdm.conf
-  backup_file "$WEB_GREETER_YML"
-  backup_file "$XFCE_DESKTOP"
-  backup_file "$GNOME_DESKTOP"
-  backup_file "$DROPIN"
-  install_packages
-  build_nody
-  install_nody
-  install_theme
-  set_web_greeter_theme
-  write_dropin
-  ensure_allow_greeter "$XFCE_DESKTOP"
-  ensure_allow_greeter "$GNOME_DESKTOP"
-  set_user_session "$DEFAULT_SESSION"
-  selinux_relabel
-  switch_dm_to_lightdm
+  [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
+  [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
+  if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    ensure_node18
+  fi
+  if [ "$DO_STEP_ENABLE" -eq 0 ] && [ "$DO_STEP_BUILD" -eq 0 ] && [ "$DO_STEP_PACKAGES" -eq 0 ] && [ "$DO_STEP_FETCH" -eq 0 ] && [ "$DO_STEP_FONTS" -eq 0 ]; then
+    info "No install steps selected"
+    return 0
+  fi
+  if [ "$DO_STEP_ENABLE" -eq 1 ] || [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_FONTS" -eq 1 ]; then
+    [ -f "${WELCOMEXP_SRC}/index.html" ] || die "WelcomeXP is not at ${WELCOMEXP_SRC}"
+    [ -d "$NODY_SRC" ] || die "nody-greeter is not at ${NODY_SRC}"
+  fi
+  if [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    [ -f "$XFCE_DESKTOP" ] || die "Missing ${XFCE_DESKTOP}"
+    [ -f "$GNOME_DESKTOP" ] || die "Missing ${GNOME_DESKTOP}. GNOME must stay reachable."
+    write_state
+    backup_file /etc/lightdm/lightdm.conf
+    backup_file "$WEB_GREETER_YML"
+    backup_file "$XFCE_DESKTOP"
+    backup_file "$GNOME_DESKTOP"
+    backup_file "$DROPIN"
+  fi
+  [ "$DO_STEP_PACKAGES" -eq 1 ] && install_packages
+  if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    build_nody
+  fi
+  if [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    install_nody
+    install_theme
+    set_web_greeter_theme
+    write_dropin
+    ensure_allow_greeter "$XFCE_DESKTOP"
+    ensure_allow_greeter "$GNOME_DESKTOP"
+    set_user_session "$DEFAULT_SESSION"
+    selinux_relabel
+    switch_dm_to_lightdm
+  else
+    info "Skipped enabling LightDM (you declined that step)."
+    return 0
+  fi
   cat <<EOF
 
 Install finished. The running login manager was NOT restarted.
@@ -768,6 +890,67 @@ do_verify() {
   return 1
 }
 
+prompt_install() {
+  local plan=()
+  require_prompts_ok
+  printf '%s\n' '' "WelcomeXP login install — press Enter for the default."
+  xp_login_warning
+  DO_STEP_PACKAGES=0
+  DO_STEP_FETCH=0
+  DO_STEP_FONTS=0
+  DO_STEP_BUILD=0
+  DO_STEP_ENABLE=0
+  if confirm "Install LightDM and nody-greeter build packages with dnf (sudo)?" y; then
+    DO_STEP_PACKAGES=1
+    plan+=("Install LightDM and nody-greeter build packages with dnf (sudo)")
+  fi
+  if confirm "Fetch WelcomeXP v0.4.2 and nody-greeter 1.6.2 sources if they are not already present?" y; then
+    DO_STEP_FETCH=1
+    plan+=("Fetch WelcomeXP v0.4.2 and nody-greeter 1.6.2 if needed")
+  fi
+  if confirm "Copy optional Tahoma fonts from a local Proton or Wine fonts folder if found?" y; then
+    DO_STEP_FONTS=1
+    plan+=("Copy optional Tahoma fonts from local Proton/Wine if found")
+  fi
+  if confirm "Build nody-greeter 1.6.2 with Node 18 if it is not already built?" y; then
+    DO_STEP_BUILD=1
+    plan+=("Build nody-greeter 1.6.2 with Node 18 if needed")
+  fi
+  if confirm "Install the greeter and WelcomeXP theme, and enable LightDM for the next boot? This replaces GDM for XFCE and GNOME until you revert." n; then
+    DO_STEP_ENABLE=1
+    plan+=("Install the greeter and WelcomeXP theme, and enable LightDM (replaces GDM on next boot)")
+  fi
+  printf '%s\n' '' 'Summary of chosen steps:'
+  if [ "${#plan[@]}" -eq 0 ]; then
+    print_plan_lines
+    info "No steps selected. Nothing to do."
+    exit 0
+  fi
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || exit 0
+}
+
+prompt_revert() {
+  local plan=()
+  require_prompts_ok
+  printf '%s\n' '' "This restores GDM for the next boot and does not restart the running display manager."
+  if ! confirm "Revert the XP Welcome login screen to GDM?" n; then
+    info "Cancelled. Nothing was changed."
+    exit 0
+  fi
+  plan+=("Enable GDM, disable LightDM, and restore backed-up login configs")
+  if [ "$PURGE" -eq 1 ]; then
+    if confirm "Also remove the installed nody-greeter binary and WelcomeXP theme?" n; then
+      plan+=("Purge nody-greeter and the WelcomeXP theme")
+    else
+      PURGE=0
+    fi
+  fi
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || exit 0
+}
+
 menu() {
   if [ ! -t 0 ]; then
     usage
@@ -806,6 +989,7 @@ parse_args() {
       --revert|revert) DO_REVERT=1 ;;
       --verify|verify) DO_VERIFY=1 ;;
       --dry-run) DRY_RUN=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
       --build|build) DO_BUILD=1 ;;
       --purge) PURGE=1 ;;
       --session)
@@ -830,30 +1014,52 @@ if [ "$DRY_RUN" -eq 1 ]; then
   info "Dry run — no files, packages, or display managers will be changed"
 fi
 
+if [ "$DO_INSTALL" -eq 1 ]; then
+  prompt_install
+fi
+if [ "$DO_REVERT" -eq 1 ]; then
+  prompt_revert
+fi
+if [ "$DO_BUILD" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ]; then
+  require_prompts_ok
+  if ! confirm "Build nody-greeter only (does not change the display manager)?" y; then
+    info "Cancelled. Nothing was changed."
+    exit 0
+  fi
+  printf '%s
+' '' 'Summary of chosen steps:'
+  print_plan_lines "Build nody-greeter 1.6.2 with Node 18 if needed"
+  confirm_proceed || exit 0
+fi
+
 if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
   info "Non-root dry run of the install plan"
   info "Work directory: ${BASE_DIR}"
-  fetch_sources
-  copy_welcome_fonts
+  [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
+  [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
   missing="$(missing_pkgs | tr '\n' ' ')"
   if [ -n "${missing// /}" ]; then
     info "Would install packages: $missing"
   else
     info "Packages already present"
   fi
-  if nody_is_built; then
-    info "Would install already-built nody-greeter from ${NODY_SRC}/build/unpacked"
-  else
-    info "Would build nody-greeter with Node ${NODE_VERSION}, then install it"
+  if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    if nody_is_built; then
+      info "Would install already-built nody-greeter from ${NODY_SRC}/build/unpacked"
+    else
+      info "Would build nody-greeter with Node ${NODE_VERSION}, then install it"
+    fi
   fi
-  info "Would copy ${WELCOMEXP_SRC} -> ${THEME_DEST}"
-  info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off"
-  info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
-  info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
-  info "Would set AccountsService session for ${TARGET_USER} to xfce"
-  info "Would: systemctl disable gdm.service"
-  info "Would: systemctl enable --force lightdm.service"
-  info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
+  if [ "$DO_STEP_ENABLE" -eq 1 ]; then
+    info "Would copy ${WELCOMEXP_SRC} -> ${THEME_DEST}"
+    info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off"
+    info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
+    info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
+    info "Would set AccountsService session for ${TARGET_USER} to xfce"
+    info "Would: systemctl disable gdm.service"
+    info "Would: systemctl enable --force lightdm.service"
+    info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
+  fi
   [ -f "$XFCE_DESKTOP" ] && info "XFCE session exists: $XFCE_DESKTOP" || warn "Missing $XFCE_DESKTOP"
   [ -f "$GNOME_DESKTOP" ] && info "GNOME session exists: $GNOME_DESKTOP" || warn "Missing $GNOME_DESKTOP"
   exit 0
