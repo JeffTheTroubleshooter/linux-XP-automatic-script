@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# xfce-xp-luna-automated-setup — idempotent Fedora installer for an XFCE session that
-# uses the B00merang Windows XP Luna theme, a GNOME-like top panel, and Plank.
-# Does not change GNOME settings.
+# xfce-xp-luna-automated-setup — idempotent Fedora or Ubuntu/Debian installer
+# for an XFCE session that uses the B00merang Windows XP Luna theme, a
+# GNOME-like top panel, and Plank. Does not change GNOME settings.
+# Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
@@ -78,43 +79,23 @@ DO_STEP_PURGE=0
 DO_STEP_LOGIN_REVERT=0
 SKIP_XP_LOGIN_PROMPTS=0
 
-# Fedora packages this installer may install. Groups start with @.
+# Package lists, PKG_MGR, GDM_UNIT, and GNOME_DESKTOP are set by init_distro.
 # wmctrl/xdotool are not used and are not installed.
-REQUIRED_PKGS=(
-  @xfce-desktop-environment
-  plank
-  xfce4-whiskermenu-plugin
-  xfce4-pulseaudio-plugin
-  xfce4-power-manager
-  xfce4-notifyd
-  unzip
-  curl
-  xrandr
-  gtk-update-icon-cache
-  xfconf
-  python3
-  systemd
-)
-
-# Installed only by --xp-login / menu item 4, not by the desktop --install.
-XP_LOGIN_PKGS=(
-  lightdm
-  lightdm-gobject
-  lightdm-gobject-devel
-  gobject-introspection-devel
-  python3-setuptools
-  cairo-devel
-  gcc
-  gcc-c++
-  make
-  git
-  patch
-  pkgconf-pkg-config
-  libxcb-devel
-  libX11-devel
-  gtk3-devel
-  xsetroot
-)
+REQUIRED_PKGS=()
+XP_LOGIN_PKGS=()
+INSTALL_TOOLS=()
+DISTRO=""
+HOST_DISTRO=""
+DISTRO_ID=""
+DISTRO_LIKE=""
+DISTRO_FORCED=0
+PKG_MGR=""
+PKG_LABEL=""
+GDM_SERVICE=""
+GDM_UNIT=""
+LIGHTDM_BIN=""
+GDM_BIN=""
+GNOME_DESKTOP=""
 
 usage() {
   cat <<EOF
@@ -124,14 +105,15 @@ Usage:
   ${SCRIPT_NAME}                Interactive menu
   ${SCRIPT_NAME} --install      Desktop install (prompts unless --yes)
   ${SCRIPT_NAME} --skip-packages
-                                Install without dnf (packages already present)
+                                Install without the package manager (packages
+                                already present)
   ${SCRIPT_NAME} --verify       Run install checks only
   ${SCRIPT_NAME} --remove       Revert everything this script added
   ${SCRIPT_NAME} --uninstall    Same as --remove
   ${SCRIPT_NAME} --remove --dry-run
                                 Print what --remove would do, change nothing
   ${SCRIPT_NAME} --remove --purge-packages
-                                Also sudo dnf remove packages this script
+                                Also sudo remove packages this script
                                 installed (never pre-existing packages)
   ${SCRIPT_NAME} --reset-dock   On install, rebuild Plank pins from GNOME
                                 favorite-apps (default: keep an existing dock)
@@ -159,6 +141,12 @@ plan, and changes nothing.
 Does not touch GNOME settings. Verification also runs at the end of install
 and after a successful remove. --xp-login is optional; --install will ask
 about it. --verify does not prompt.
+
+Supports Fedora (dnf) and Ubuntu/Debian (apt). The distro is read from
+/etc/os-release. Override with XP_FORCE_DISTRO=ubuntu or
+XP_FORCE_DISTRO=fedora (test only; a real install is refused). Preflight
+prints each missing tool, the exact package for this distro, why it is
+needed, and one copy-paste install command, then offers to run it.
 EOF
 }
 
@@ -245,12 +233,12 @@ print_plan_lines() {
 }
 
 xp_login_warning() {
-  cat <<'EOF'
+  cat <<EOF
 
-WARNING: The XP Welcome login screen replaces GDM with LightDM for the next
-boot. That is the login screen for every session, including GNOME. GNOME
-itself stays installed, but you will not get the GDM login screen until you
-revert.
+WARNING: The XP Welcome login screen replaces GDM (${GDM_UNIT}) with LightDM
+for the next boot. That is the login screen for every session, including
+GNOME. GNOME itself stays installed, but you will not get the GDM login
+screen until you revert.
 
 This does not restart the running display manager. Reboot when you are ready.
 
@@ -261,7 +249,7 @@ If the login screen fails after reboot:
   3. sudo reboot
 
 Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 
 EOF
 }
@@ -402,138 +390,574 @@ remove_backup_source() {
 
 # --------------- packages ---------------
 
-# Map a command to a Fedora package name for preflight hints.
-tool_package() {
-  case "$1" in
-    curl) echo curl ;;
-    unzip) echo unzip ;;
-    python3) echo python3 ;;
-    xrandr) echo xrandr ;;
-    xfconf-query) echo xfconf ;;
-    gtk-update-icon-cache) echo gtk-update-icon-cache ;;
-    gsettings) echo glib2 ;;
-    setsid) echo util-linux ;;
-    dnf) echo dnf ;;
-    sudo) echo sudo ;;
-    plank) echo plank ;;
-    xfce4-panel) echo xfce4-panel ;;
-    pactl) echo pulseaudio-utils ;;
-    coredumpctl) echo systemd ;;
-    xprop) echo xprop ;;
-    efibootmgr) echo efibootmgr ;;
-    *) echo "" ;;
+# XP_FORCE_DISTRO=fedora|ubuntu|debian overrides /etc/os-release (tests only).
+# A real install is refused when the override does not match the host.
+
+read_os_release_field() {
+  local key="$1" file="${2:-/etc/os-release}"
+  [[ -r "${file}" ]] || return 0
+  awk -F= -v k="${key}" '
+    $1 == k {
+      val = $0
+      sub(/^[^=]+=/, "", val)
+      gsub(/^"/, "", val)
+      gsub(/"$/, "", val)
+      print val
+      exit
+    }
+  ' "${file}"
+}
+
+find_gnome_session() {
+  local f
+  for f in \
+    /usr/share/wayland-sessions/gnome.desktop \
+    /usr/share/wayland-sessions/ubuntu.desktop \
+    /usr/share/wayland-sessions/ubuntu-wayland.desktop \
+    /usr/share/wayland-sessions/gnome-wayland.desktop \
+    /usr/share/xsessions/gnome.desktop \
+    /usr/share/xsessions/ubuntu.desktop \
+    /usr/share/xsessions/ubuntu-xorg.desktop
+  do
+    if [[ -f "${f}" ]]; then
+      printf '%s\n' "${f}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+classify_distro_family() {
+  local id="${1,,}" like="${2,,}"
+  case " ${id} ${like} " in
+    *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*|*" nobara "*)
+      printf '%s\n' fedora
+      return 0
+      ;;
+    *" ubuntu "*|*" debian "*|*" linuxmint "*|*" pop "*|*" elementary "*)
+      printf '%s\n' debian
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+sniff_distro_family() {
+  if have dnf && ! have apt-get && ! have apt; then
+    printf '%s\n' fedora
+  elif have apt-get || have apt; then
+    printf '%s\n' debian
+  else
+    printf '%s\n' fedora
+  fi
+}
+
+apply_distro_package_lists() {
+  case "${DISTRO}" in
+    debian)
+      PKG_MGR=apt-get
+      PKG_LABEL="Ubuntu/Debian"
+      GDM_SERVICE=gdm3.service
+      GDM_UNIT=gdm3
+      LIGHTDM_BIN=/usr/sbin/lightdm
+      GDM_BIN=/usr/sbin/gdm3
+      REQUIRED_PKGS=(
+        xfce4
+        xfce4-goodies
+        xfce4-whiskermenu-plugin
+        xfce4-pulseaudio-plugin
+        xfce4-power-manager
+        xfce4-notifyd
+        plank
+        unzip
+        curl
+        x11-xserver-utils
+        libgtk-3-bin
+        xfconf
+        python3
+      )
+      XP_LOGIN_PKGS=(
+        lightdm
+        liblightdm-gobject-1-dev
+        gobject-introspection
+        libgirepository1.0-dev
+        python3-setuptools
+        libcairo2-dev
+        build-essential
+        libxcb1-dev
+        libx11-dev
+        libgtk-3-dev
+        x11-xserver-utils
+        git
+        patch
+        pkg-config
+      )
+      INSTALL_TOOLS=(apt-get sudo)
+      ;;
+    *)
+      PKG_MGR=dnf
+      PKG_LABEL=Fedora
+      GDM_SERVICE=gdm.service
+      GDM_UNIT=gdm
+      LIGHTDM_BIN=/usr/sbin/lightdm
+      GDM_BIN=/usr/sbin/gdm
+      REQUIRED_PKGS=(
+        @xfce-desktop-environment
+        plank
+        xfce4-whiskermenu-plugin
+        xfce4-pulseaudio-plugin
+        xfce4-power-manager
+        xfce4-notifyd
+        unzip
+        curl
+        xrandr
+        gtk-update-icon-cache
+        xfconf
+        python3
+        systemd
+      )
+      XP_LOGIN_PKGS=(
+        lightdm
+        lightdm-gobject
+        lightdm-gobject-devel
+        gobject-introspection-devel
+        python3-setuptools
+        cairo-devel
+        gcc
+        gcc-c++
+        make
+        git
+        patch
+        pkgconf-pkg-config
+        libxcb-devel
+        libX11-devel
+        gtk3-devel
+        xsetroot
+      )
+      INSTALL_TOOLS=(dnf sudo)
+      ;;
   esac
 }
 
-# Required command-line tools (not wmctrl/xdotool: this script does not use them).
-REQUIRED_TOOLS=(curl unzip python3 xrandr xfconf-query gtk-update-icon-cache gsettings setsid)
-INSTALL_TOOLS=(dnf sudo)
+init_distro() {
+  local id="" like="" forced="" family=""
+  DISTRO_FORCED=0
+  if [[ -r /etc/os-release ]]; then
+    id="$(read_os_release_field ID)"
+    like="$(read_os_release_field ID_LIKE)"
+  fi
+  id="${id,,}"
+  like="${like,,}"
+  DISTRO_ID="${id:-unknown}"
+  DISTRO_LIKE="${like}"
+  if family="$(classify_distro_family "${id}" "${like}")"; then
+    HOST_DISTRO="${family}"
+  else
+    HOST_DISTRO="$(sniff_distro_family)"
+    if [[ -z "${XP_FORCE_DISTRO:-}" ]]; then
+      warn "Unrecognized distro '${DISTRO_ID}'; treating the host as ${HOST_DISTRO}."
+    fi
+  fi
+
+  forced="${XP_FORCE_DISTRO:-}"
+  forced="${forced,,}"
+  if [[ -n "${forced}" ]]; then
+    if family="$(classify_distro_family "${forced}" "${forced}")"; then
+      DISTRO="${family}"
+    else
+      die "XP_FORCE_DISTRO must be fedora, ubuntu, or debian (got '${XP_FORCE_DISTRO}')."
+    fi
+    if [[ "${DISTRO}" != "${HOST_DISTRO}" ]]; then
+      DISTRO_FORCED=1
+    fi
+  else
+    DISTRO="${HOST_DISTRO}"
+  fi
+
+  apply_distro_package_lists
+  GNOME_DESKTOP="$(find_gnome_session || true)"
+  [[ -n "${GNOME_DESKTOP}" ]] || GNOME_DESKTOP=/usr/share/wayland-sessions/gnome.desktop
+
+  if [[ "${DISTRO_FORCED}" -eq 1 ]]; then
+    warn "XP_FORCE_DISTRO=${XP_FORCE_DISTRO}: using ${PKG_LABEL} package names and commands (host is ${HOST_DISTRO})."
+  fi
+}
+
+host_uefi_label() {
+  case "${HOST_DISTRO}" in
+    debian) printf '%s\n' Ubuntu ;;
+    *) printf '%s\n' Fedora ;;
+  esac
+}
+
+is_expected_uefi_entry() {
+  local line="$1"
+  case "${HOST_DISTRO}" in
+    debian)
+      [[ "${line}" == *[Uu][Bb][Uu][Nn][Tt][Uu]* ]] \
+        || [[ "${line}" == *[Dd][Ee][Bb][Ii][Aa][Nn]* ]] \
+        || [[ "${line}" == *EFI\\UBUNTU* ]] || [[ "${line}" == *EFI/UBUNTU* ]] \
+        || [[ "${line}" == *EFI\\DEBIAN* ]] || [[ "${line}" == *EFI/DEBIAN* ]]
+      ;;
+    *)
+      [[ "${line}" == *[Ff][Ee][Dd][Oo][Rr][Aa]* ]] \
+        || [[ "${line}" == *EFI\\FEDORA* ]] || [[ "${line}" == *EFI/FEDORA* ]]
+      ;;
+  esac
+}
+
+pkg_installed() {
+  case "${DISTRO}" in
+    debian)
+      dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -qx 'install ok installed'
+      ;;
+    *)
+      rpm -q --quiet "$1" 2>/dev/null
+      ;;
+  esac
+}
+
+# Keep the old name so existing Fedora call sites keep working.
+rpm_installed() { pkg_installed "$1"; }
+
+pkg_mgr_present() {
+  case "${DISTRO}" in
+    debian) have apt-get || have apt ;;
+    *) have dnf ;;
+  esac
+}
+
+# One ready-to-copy install command for the detected distro.
+# Never prints dnf on Ubuntu/Debian or apt on Fedora.
+pkg_install_command() {
+  if [[ "$#" -eq 0 ]]; then
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian)
+      printf 'sudo apt update && sudo apt install -y'
+      ;;
+    *)
+      printf 'sudo dnf install -y'
+      ;;
+  esac
+  printf ' %s' "$@"
+  printf '\n'
+}
+
+pkg_remove_command() {
+  if [[ "$#" -eq 0 ]]; then
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian) printf 'sudo apt remove -y' ;;
+    *) printf 'sudo dnf remove -y' ;;
+  esac
+  printf ' %s' "$@"
+  printf '\n'
+}
+
+tool_package() {
+  case "${DISTRO}" in
+    debian)
+      case "$1" in
+        curl) echo curl ;;
+        unzip) echo unzip ;;
+        python3) echo python3 ;;
+        xrandr) echo x11-xserver-utils ;;
+        xfconf-query) echo xfconf ;;
+        gtk-update-icon-cache) echo libgtk-3-bin ;;
+        gsettings) echo libglib2.0-bin ;;
+        setsid) echo util-linux ;;
+        apt-get|apt) echo apt ;;
+        sudo) echo sudo ;;
+        plank) echo plank ;;
+        xfce4-panel) echo xfce4-panel ;;
+        pactl) echo pulseaudio-utils ;;
+        coredumpctl) echo systemd-coredump ;;
+        xprop) echo x11-utils ;;
+        efibootmgr) echo efibootmgr ;;
+        *) echo "$1" ;;
+      esac
+      ;;
+    *)
+      case "$1" in
+        curl) echo curl ;;
+        unzip) echo unzip ;;
+        python3) echo python3 ;;
+        xrandr) echo xrandr ;;
+        xfconf-query) echo xfconf ;;
+        gtk-update-icon-cache) echo gtk-update-icon-cache ;;
+        gsettings) echo glib2 ;;
+        setsid) echo util-linux ;;
+        dnf) echo dnf ;;
+        sudo) echo sudo ;;
+        plank) echo plank ;;
+        xfce4-panel) echo xfce4-panel ;;
+        pactl) echo pulseaudio-utils ;;
+        coredumpctl) echo systemd ;;
+        xprop) echo xprop ;;
+        efibootmgr) echo efibootmgr ;;
+        *) echo "$1" ;;
+      esac
+      ;;
+  esac
+}
+
+tool_why() {
+  case "$1" in
+    curl) echo "download the B00merang theme and icon zips" ;;
+    unzip) echo "extract the theme and icon zips" ;;
+    python3) echo "scale icons, match displays, and restore xfconf XML" ;;
+    xrandr) echo "apply the saved display layout" ;;
+    xfconf-query) echo "read and write XFCE theme, panel, and display settings" ;;
+    gtk-update-icon-cache) echo "build the icon theme cache" ;;
+    gsettings) echo "read GNOME favorite-apps so Plank can pin the same apps" ;;
+    setsid) echo "restart xfce4-panel and Plank in a new session" ;;
+    dnf) echo "install required Fedora packages" ;;
+    apt-get|apt) echo "install required Ubuntu/Debian packages" ;;
+    sudo) echo "run the package manager" ;;
+    plank) echo "the bottom Windows XP-style dock" ;;
+    xfce4-panel) echo "the top panel" ;;
+    pactl) echo "confirm PulseAudio is reachable for the volume plugin" ;;
+    coredumpctl) echo "check for panel or Plank crash dumps" ;;
+    xprop) echo "confirm the panel is on the primary monitor" ;;
+    efibootmgr) echo "read-only check of the UEFI boot order (never writes firmware)" ;;
+    *) echo "required by the installer" ;;
+  esac
+}
+
+print_missing_tool() {
+  local tool="$1" optional="${2:-0}" status
+  if [[ "${optional}" -eq 1 ]]; then
+    status="missing (optional until packages are installed)"
+  else
+    status="MISSING"
+  fi
+  printf '  %-24s %s\n' "${tool}" "${status}"
+  printf '    package: %s\n' "$(tool_package "${tool}")"
+  printf '    why: %s\n' "$(tool_why "${tool}")"
+}
+
+tool_is_present() {
+  local tool="$1"
+  case "${tool}" in
+    apt-get|apt) have apt-get || have apt ;;
+    *) have "${tool}" ;;
+  esac
+}
+
+# Unique package names for a list of missing tools, skipping the package manager itself.
+packages_for_tools() {
+  local tool pkg
+  local -A seen=()
+  for tool in "$@"; do
+    case "${tool}" in
+      dnf|apt-get|apt) continue ;;
+    esac
+    pkg="$(tool_package "${tool}")"
+    [[ -n "${pkg}" ]] || continue
+    if [[ -z "${seen[${pkg}]:-}" ]]; then
+      seen["${pkg}"]=1
+      printf '%s\n' "${pkg}"
+    fi
+  done
+}
+
+run_pkg_install() {
+  if [[ "$#" -eq 0 ]]; then
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian)
+      sudo apt-get update
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+      ;;
+    *)
+      sudo dnf install -y "$@"
+      ;;
+  esac
+}
+
+refuse_forced_real_install() {
+  if [[ "${DISTRO_FORCED}" -eq 1 && "${DRY_RUN}" -eq 0 ]]; then
+    die "XP_FORCE_DISTRO is set; refusing a real install so the host is not given the wrong package list."
+  fi
+}
+
+REQUIRED_TOOLS=(
+  curl
+  unzip
+  python3
+  xrandr
+  xfconf-query
+  gtk-update-icon-cache
+  gsettings
+  setsid
+)
+OPTIONAL_TOOLS=(
+  plank
+  xfce4-panel
+  pactl
+  coredumpctl
+  xprop
+  efibootmgr
+)
 
 preflight_deps() {
-  local t missing=() hint pkg need_dnf=0
-  log "Preflight: checking required tools"
-  for t in "${REQUIRED_TOOLS[@]}"; do
-    if have "${t}"; then
-      printf '  %-24s OK\n' "${t}"
+  local missing=() optional_missing=() still=() tool pkgs=() pkg
+  log "Preflight: checking required tools (${DISTRO_ID}, ${PKG_LABEL})"
+  for tool in "${REQUIRED_TOOLS[@]}"; do
+    if tool_is_present "${tool}"; then
+      printf '  %-24s OK\n' "${tool}"
     else
-      pkg="$(tool_package "${t}")"
-      hint="${pkg:+ (dnf install ${pkg})}"
-      printf '  %-24s MISSING%s\n' "${t}" "${hint}"
-      missing+=("${t}")
+      print_missing_tool "${tool}" 0
+      missing+=("${tool}")
     fi
   done
-  if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
-    need_dnf=1
-    for t in "${INSTALL_TOOLS[@]}"; do
-      if have "${t}"; then
-        printf '  %-24s OK\n' "${t}"
-      else
-        pkg="$(tool_package "${t}")"
-        hint="${pkg:+ (dnf install ${pkg})}"
-        printf '  %-24s MISSING%s\n' "${t}" "${hint}"
-        missing+=("${t}")
-      fi
-    done
+  for tool in "${INSTALL_TOOLS[@]}"; do
+    # When XP_FORCE_DISTRO targets a different distro, do not require that
+    # distro's package manager on the host (dry-run / tests only).
+    if [[ "${DISTRO_FORCED}" -eq 1 ]] && [[ "${tool}" == dnf || "${tool}" == apt-get || "${tool}" == apt ]]; then
+      printf '  %-24s skipped (XP_FORCE_DISTRO; host uses a different package manager)\n' "${tool}"
+      continue
+    fi
+    if tool_is_present "${tool}"; then
+      printf '  %-24s OK\n' "${tool}"
+    else
+      print_missing_tool "${tool}" 0
+      missing+=("${tool}")
+    fi
+  done
+  for tool in "${OPTIONAL_TOOLS[@]}"; do
+    if tool_is_present "${tool}"; then
+      printf '  %-24s OK (optional)\n' "${tool}"
+    else
+      print_missing_tool "${tool}" 1
+      optional_missing+=("${tool}")
+    fi
+  done
+
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    return 0
   fi
-  # Helpful, but not fatal if we are only installing packages or already have them.
-  for t in plank xfce4-panel pactl coredumpctl xprop efibootmgr; do
-    if have "${t}"; then
-      printf '  %-24s OK\n' "${t}"
-    else
-      pkg="$(tool_package "${t}")"
-      printf '  %-24s missing (optional until packages are installed%s)\n' \
-        "${t}" "${pkg:+; dnf install ${pkg}}"
-    fi
-  done
-  if ((${#missing[@]})); then
-    warn "Missing required tools: ${missing[*]}"
+
+  mapfile -t pkgs < <(packages_for_tools "${missing[@]}")
+
+  echo
+  echo "Missing required tools. Install them with this ${PKG_LABEL} command:"
+  echo
+  if [[ ${#pkgs[@]} -gt 0 ]]; then
+    printf '  '
+    pkg_install_command "${pkgs[@]}"
+  else
+    echo "  (the ${PKG_LABEL} package manager itself is missing; install it from the distro media, then re-run)"
+  fi
+  echo
+  if [[ ${#optional_missing[@]} -gt 0 ]]; then
+    echo "Optional missing tools are listed above with their packages. They are not in that command; the later desktop package step installs them."
+    echo
+  fi
+
+  if [[ "${SKIP_PACKAGES}" -eq 1 ]]; then
+    die "Required tools are missing and --skip-packages is set. Run the command above, then re-run this script."
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "Dry-run: would offer to run the command above ([y/N]), then re-check tools. Not installing packages."
     return 1
   fi
-  return 0
+
+  refuse_forced_real_install
+
+  if [[ ${#pkgs[@]} -eq 0 ]]; then
+    die "Required tools are missing and cannot be installed automatically."
+  fi
+  if ! have sudo; then
+    die "sudo is missing. Run the command above as root, then re-run this script."
+  fi
+  if ! pkg_mgr_present; then
+    die "The ${PKG_LABEL} package manager is missing. Run the command above, then re-run this script."
+  fi
+
+  if confirm "Install these packages now?" n; then
+    run_pkg_install "${pkgs[@]}"
+    still=()
+    for tool in "${missing[@]}"; do
+      tool_is_present "${tool}" || still+=("${tool}")
+    done
+    if [[ ${#still[@]} -gt 0 ]]; then
+      die "Still missing after install: ${still[*]}. Install the packages by hand and re-run."
+    fi
+    log "Required tools are now present."
+  else
+    die "Required tools are missing. Run the command above, then re-run this script."
+  fi
 }
 
-rpm_installed() {
-  rpm -q --quiet "$1" 2>/dev/null
-}
-
-# Record explicit required packages that are not already installed (not deps).
-# Groups are expanded when dnf is available; only missing member packages
-# are added to the manifest.
 collect_missing_required_pkgs() {
-  local pkg members
-  local -a missing=()
+  local pkg members member
+  MISSING_REQUIRED_PKGS=()
   for pkg in "${REQUIRED_PKGS[@]}"; do
     if [[ "${pkg}" == @* ]]; then
+      if [[ "${DISTRO}" != fedora ]]; then
+        continue
+      fi
       if have dnf; then
         members="$(dnf -q group info "${pkg#@}" 2>/dev/null \
-          | awk '/^   / {print $1}' \
-          | grep -E '^[A-Za-z0-9][A-Za-z0-9._+-]*$' || true)"
-        if [[ -z "${members}" ]]; then
-          # Group not queryable; record the group token only if no xfce4-panel yet.
-          if ! rpm_installed xfce4-panel; then
-            missing+=("${pkg}")
-          fi
-        else
-          local m
-          for m in ${members}; do
-            rpm_installed "${m}" || missing+=("${m}")
-          done
+          | awk '/^   [^ ]/{print $1}' || true)"
+        if [[ -n "${members}" ]]; then
+          while read -r member; do
+            [[ -z "${member}" ]] && continue
+            pkg_installed "${member}" || MISSING_REQUIRED_PKGS+=("${member}")
+          done <<<"${members}"
+          continue
         fi
-      else
-        rpm_installed xfce4-panel || missing+=("${pkg}")
       fi
+      warn "Could not expand group ${pkg}; will let the package manager handle it"
+      MISSING_REQUIRED_PKGS+=("${pkg}")
       continue
     fi
-    if [[ "${pkg}" == systemd ]]; then
-      # Always present on Fedora Workstation; never mark it for purge.
-      continue
+    if ! pkg_installed "${pkg}"; then
+      # systemd is already present on Fedora Workstation; never mark it for purge.
+      if [[ "${pkg}" == systemd ]]; then
+        continue
+      fi
+      MISSING_REQUIRED_PKGS+=("${pkg}")
     fi
-    rpm_installed "${pkg}" || missing+=("${pkg}")
   done
-  if ((${#missing[@]})); then
-    printf '%s\n' "${missing[@]}" | awk 'NF && !seen[$0]++'
-  fi
 }
 
 write_package_manifest() {
-  local tmp
   mkdir -p "${BACKUP_ROOT}"
-  tmp="$(collect_missing_required_pkgs || true)"
-  if [[ -z "${tmp}" ]]; then
-    log "All required packages already installed; package manifest is empty"
-    : > "${PKG_MANIFEST}"
+  collect_missing_required_pkgs
+  if [[ -f "${PKG_MANIFEST}" ]]; then
+    log "Keeping existing package manifest at ${PKG_MANIFEST}"
     return 0
   fi
-  printf '%s\n' "${tmp}" > "${PKG_MANIFEST}"
-  log "Package manifest (will be newly installed):"
-  sed 's/^/  /' "${PKG_MANIFEST}"
+  {
+    printf '# Packages that were not already installed when this script first ran.\n'
+    printf '# Used by --remove --purge-packages. Do not add pre-existing packages.\n'
+    if ((${#MISSING_REQUIRED_PKGS[@]})); then
+      printf '%s\n' "${MISSING_REQUIRED_PKGS[@]}"
+    fi
+  } > "${PKG_MANIFEST}"
+  log "Wrote package manifest (${#MISSING_REQUIRED_PKGS[@]} new packages) to ${PKG_MANIFEST}"
 }
 
 install_packages() {
   write_package_manifest
-  log "Installing packages with dnf (sudo)"
-  sudo dnf install -y "${REQUIRED_PKGS[@]}"
+  log "Installing packages with ${PKG_MGR} (sudo)"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] '
+    pkg_install_command "${REQUIRED_PKGS[@]}"
+    return 0
+  fi
+  refuse_forced_real_install
+  run_pkg_install "${REQUIRED_PKGS[@]}"
 }
+
+init_distro
 
 # --------------- themes / icons ---------------
 
@@ -1286,8 +1710,8 @@ verify_boot_order() {
     id="${BASH_REMATCH[1]}"
     if [[ "${line}" == *BBS\(* ]]; then
       kind["${id}"]="bbs"
-    elif [[ "${line}" == *[Ff][Ee][Dd][Oo][Rr][Aa]* ]] || [[ "${line}" == *EFI\\FEDORA* ]] || [[ "${line}" == *EFI/FEDORA* ]]; then
-      kind["${id}"]="fedora-uefi"
+    elif is_expected_uefi_entry "${line}"; then
+      kind["${id}"]="os-uefi"
     else
       kind["${id}"]="other"
     fi
@@ -1296,14 +1720,14 @@ verify_boot_order() {
   IFS=',' read -r -a order <<<"${rest}"
   for id in "${order[@]}"; do
     id="${id// /}"
-    if [[ "${kind[$id]:-}" == "fedora-uefi" ]]; then
+    if [[ "${kind[$id]:-}" == "os-uefi" ]]; then
       fedora_ids+=("${id}")
     else
       other_ids+=("${id}")
     fi
   done
   for id in "${!kind[@]}"; do
-    if [[ "${kind[$id]}" == "fedora-uefi" ]]; then
+    if [[ "${kind[$id]}" == "os-uefi" ]]; then
       local already=0 f
       for f in "${fedora_ids[@]+"${fedora_ids[@]}"}"; do
         [[ "${f}" == "${id}" ]] && already=1
@@ -1315,8 +1739,8 @@ verify_boot_order() {
   done
 
   first_kind="${kind[$first]:-unknown}"
-  if [[ "${first_kind}" == "fedora-uefi" ]]; then
-    pass_fail "UEFI boot order" 1 "BootOrder starts with Fedora UEFI Boot${first}"
+  if [[ "${first_kind}" == "os-uefi" ]]; then
+    pass_fail "UEFI boot order" 1 "BootOrder starts with $(host_uefi_label) UEFI Boot${first}"
     return
   fi
 
@@ -1330,7 +1754,7 @@ verify_boot_order() {
     pass_warn "UEFI boot order" "first entry Boot${first} is a legacy BBS device. The 'no boot drive' issue is firmware-side (try disabling BIOS Fast Boot). Boot order is never changed automatically. Suggested: sudo efibootmgr -o ${suggested}"
   else
     line="$(grep -E "^Boot${first}" <<<"${out}" | head -1 | tr '\t' ' ' | cut -c1-90)"
-    pass_warn "UEFI boot order" "first entry Boot${first} is not a UEFI Fedora entry (${line}). Never changed automatically. Suggested: sudo efibootmgr -o ${suggested}"
+    pass_warn "UEFI boot order" "first entry Boot${first} is not a UEFI $(host_uefi_label) entry (${line}). Never changed automatically. Suggested: sudo efibootmgr -o ${suggested}"
   fi
 }
 
@@ -1628,7 +2052,7 @@ purge_script_packages() {
   if [[ ! -s "${PKG_MANIFEST}" ]]; then
     warn "No package manifest (or it is empty). Will not remove any packages."
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '  [dry-run] sudo dnf remove skipped (empty or missing %s)\n' "${PKG_MANIFEST}"
+      printf '  [dry-run] package remove skipped (empty or missing %s)\n' "${PKG_MANIFEST}"
     fi
     return 0
   fi
@@ -1639,7 +2063,7 @@ purge_script_packages() {
   fi
   for p in "${pkgs[@]}"; do
     if [[ "${p}" == @* ]]; then
-      warn "Skipping group token in manifest (will not dnf remove ${p})"
+      warn "Skipping group token in manifest (will not remove ${p})"
       continue
     fi
     if ! rpm_installed "${p}"; then
@@ -1652,9 +2076,14 @@ purge_script_packages() {
     log "No manifest packages are still installed"
     return 0
   fi
-  remove_step "sudo dnf remove -y ${safe[*]}"
+  local rm_cmd
+  rm_cmd="$(pkg_remove_command "${safe[@]}")"
+  remove_step "${rm_cmd}"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
-    sudo dnf remove -y "${safe[@]}"
+    case "${DISTRO}" in
+      debian) sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y "${safe[@]}" ;;
+      *) sudo dnf remove -y "${safe[@]}" ;;
+    esac
   fi
 }
 
@@ -1785,9 +2214,9 @@ cmd_remove() {
   plan+=("Revert XP Luna desktop changes (themes, icons, Thunar, Plank, panel, layout helper)")
 
   if [[ "${PURGE_PACKAGES}" -eq 1 ]]; then
-    if confirm "Also sudo dnf remove packages this script installed (never pre-existing packages)?" n; then
+    if confirm "Also sudo ${PKG_MGR} remove packages this script installed (never pre-existing packages)?" n; then
       DO_STEP_PURGE=1
-      plan+=("sudo dnf remove packages listed in the install-time manifest")
+      plan+=("sudo ${PKG_MGR} remove packages listed in the install-time manifest")
     else
       PURGE_PACKAGES=0
     fi
@@ -2107,7 +2536,7 @@ cmd_install() {
 
   printf '%s\n' '' "Install steps — press Enter for the default."
   if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
-    if confirm "Install required Fedora packages with dnf (sudo)?" y; then
+    if confirm "Install required ${PKG_LABEL} packages with ${PKG_MGR} (sudo)?" y; then
       DO_STEP_PACKAGES=1
     fi
   else
@@ -2143,8 +2572,8 @@ cmd_install() {
     fi
   fi
 
-  [[ "${DO_STEP_PACKAGES}" -eq 1 ]] && plan+=("Install required Fedora packages with dnf (sudo)")
-  [[ "${SKIP_PACKAGES}" -eq 1 ]] && plan+=("Skip dnf (--skip-packages)")
+  [[ "${DO_STEP_PACKAGES}" -eq 1 ]] && plan+=("Install required ${PKG_LABEL} packages with ${PKG_MGR} (sudo)")
+  [[ "${SKIP_PACKAGES}" -eq 1 ]] && plan+=("Skip ${PKG_MGR} (--skip-packages)")
   [[ "${DO_STEP_THEME}" -eq 1 ]] && plan+=("Install the XP Luna theme and icons")
   [[ "${DO_STEP_THUNAR}" -eq 1 ]] && plan+=("Set the Thunar folder icon to the XP yellow folder")
   [[ "${DO_STEP_PLANK}" -eq 1 ]] && plan+=("Set up the Plank dock and pinned apps")
@@ -2162,6 +2591,9 @@ cmd_install() {
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '%s\n' '' 'Install dry-run (no changes will be made)' '----------------------------------------'
+    if ! preflight_deps; then
+      warn "Dry-run: required tools are missing. The command above is what install would offer to run."
+    fi
     local line
     for line in "${plan[@]}"; do
       printf '  [dry-run] %s\n' "${line}"

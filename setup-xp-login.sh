@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# setup-xp-login.sh — install or revert the WelcomeXP LightDM login screen on Fedora.
-# Does not restart the running display manager. Reboot after install or revert.
+# setup-xp-login.sh — install or revert the WelcomeXP LightDM login screen on
+# Fedora or Ubuntu/Debian. Does not restart the running display manager.
+# Reboot after install or revert.
+# Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -55,24 +57,19 @@ XFCE_DESKTOP="/usr/share/xsessions/xfce.desktop"
 GNOME_DESKTOP="/usr/share/wayland-sessions/gnome.desktop"
 NODE_VERSION="18.20.8"
 DEFAULT_SESSION="xfce"
-REQUIRED_PKGS=(
-  lightdm
-  lightdm-gobject
-  lightdm-gobject-devel
-  gobject-introspection-devel
-  python3-setuptools
-  cairo-devel
-  gcc
-  gcc-c++
-  make
-  git
-  patch
-  pkgconf-pkg-config
-  libxcb-devel
-  libX11-devel
-  gtk3-devel
-  xsetroot
-)
+# Package lists, PKG_MGR, and GDM_UNIT are set by init_distro.
+REQUIRED_PKGS=()
+DISTRO=""
+HOST_DISTRO=""
+DISTRO_ID=""
+DISTRO_LIKE=""
+DISTRO_FORCED=0
+PKG_MGR=""
+PKG_LABEL=""
+GDM_SERVICE=""
+GDM_UNIT=""
+LIGHTDM_BIN=""
+GDM_BIN=""
 
 DO_INSTALL=0
 DO_REVERT=0
@@ -127,13 +124,224 @@ If the login screen fails after reboot: Ctrl+Alt+F3, log in, then:
   sudo ${SCRIPT_PATH} --revert
   sudo reboot
 Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 EOF
 }
 
 info() { printf '%s\n' "-> $*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+read_os_release_field() {
+  local key="$1" file="${2:-/etc/os-release}"
+  [ -r "${file}" ] || return 0
+  awk -F= -v k="${key}" '
+    $1 == k {
+      val = $0
+      sub(/^[^=]+=/, "", val)
+      gsub(/^"/, "", val)
+      gsub(/"$/, "", val)
+      print val
+      exit
+    }
+  ' "${file}"
+}
+
+find_gnome_session() {
+  local f
+  for f in \
+    /usr/share/wayland-sessions/gnome.desktop \
+    /usr/share/wayland-sessions/ubuntu.desktop \
+    /usr/share/wayland-sessions/ubuntu-wayland.desktop \
+    /usr/share/wayland-sessions/gnome-wayland.desktop \
+    /usr/share/xsessions/gnome.desktop \
+    /usr/share/xsessions/ubuntu.desktop \
+    /usr/share/xsessions/ubuntu-xorg.desktop
+  do
+    if [ -f "${f}" ]; then
+      printf '%s\n' "${f}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+classify_distro_family() {
+  local id="${1,,}" like="${2,,}"
+  case " ${id} ${like} " in
+    *" fedora "*|*" rhel "*|*" centos "*|*" rocky "*|*" almalinux "*|*" nobara "*)
+      printf '%s\n' fedora
+      return 0
+      ;;
+    *" ubuntu "*|*" debian "*|*" linuxmint "*|*" pop "*|*" elementary "*)
+      printf '%s\n' debian
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+sniff_distro_family() {
+  if have dnf && ! have apt-get && ! have apt; then
+    printf '%s\n' fedora
+  elif have apt-get || have apt; then
+    printf '%s\n' debian
+  else
+    printf '%s\n' fedora
+  fi
+}
+
+apply_login_package_lists() {
+  case "${DISTRO}" in
+    debian)
+      PKG_MGR=apt-get
+      PKG_LABEL="Ubuntu/Debian"
+      GDM_SERVICE=gdm3.service
+      GDM_UNIT=gdm3
+      LIGHTDM_BIN=/usr/sbin/lightdm
+      GDM_BIN=/usr/sbin/gdm3
+      REQUIRED_PKGS=(
+        lightdm
+        liblightdm-gobject-1-dev
+        gobject-introspection
+        libgirepository1.0-dev
+        python3-setuptools
+        libcairo2-dev
+        build-essential
+        libxcb1-dev
+        libx11-dev
+        libgtk-3-dev
+        x11-xserver-utils
+        git
+        patch
+        pkg-config
+      )
+      ;;
+    *)
+      PKG_MGR=dnf
+      PKG_LABEL=Fedora
+      GDM_SERVICE=gdm.service
+      GDM_UNIT=gdm
+      LIGHTDM_BIN=/usr/sbin/lightdm
+      GDM_BIN=/usr/sbin/gdm
+      REQUIRED_PKGS=(
+        lightdm
+        lightdm-gobject
+        lightdm-gobject-devel
+        gobject-introspection-devel
+        python3-setuptools
+        cairo-devel
+        gcc
+        gcc-c++
+        make
+        git
+        patch
+        pkgconf-pkg-config
+        libxcb-devel
+        libX11-devel
+        gtk3-devel
+        xsetroot
+      )
+      ;;
+  esac
+}
+
+init_distro() {
+  local id="" like="" forced="" family="" found=""
+  DISTRO_FORCED=0
+  if [ -r /etc/os-release ]; then
+    id="$(read_os_release_field ID)"
+    like="$(read_os_release_field ID_LIKE)"
+  fi
+  id="${id,,}"
+  like="${like,,}"
+  DISTRO_ID="${id:-unknown}"
+  DISTRO_LIKE="${like}"
+  if family="$(classify_distro_family "${id}" "${like}")"; then
+    HOST_DISTRO="${family}"
+  else
+    HOST_DISTRO="$(sniff_distro_family)"
+    if [ -z "${XP_FORCE_DISTRO:-}" ]; then
+      warn "Unrecognized distro '${DISTRO_ID}'; treating the host as ${HOST_DISTRO}."
+    fi
+  fi
+
+  forced="${XP_FORCE_DISTRO:-}"
+  forced="${forced,,}"
+  if [ -n "${forced}" ]; then
+    if family="$(classify_distro_family "${forced}" "${forced}")"; then
+      DISTRO="${family}"
+    else
+      die "XP_FORCE_DISTRO must be fedora, ubuntu, or debian (got '${XP_FORCE_DISTRO}')."
+    fi
+    if [ "${DISTRO}" != "${HOST_DISTRO}" ]; then
+      DISTRO_FORCED=1
+    fi
+  else
+    DISTRO="${HOST_DISTRO}"
+  fi
+
+  apply_login_package_lists
+  found="$(find_gnome_session || true)"
+  if [ -n "${found}" ]; then
+    GNOME_DESKTOP="${found}"
+  fi
+
+  if [ "${DISTRO_FORCED}" -eq 1 ]; then
+    warn "XP_FORCE_DISTRO=${XP_FORCE_DISTRO}: using ${PKG_LABEL} package names and commands (host is ${HOST_DISTRO})."
+  fi
+}
+
+pkg_installed() {
+  case "${DISTRO}" in
+    debian)
+      dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -qx 'install ok installed'
+      ;;
+    *)
+      rpm -q "$1" >/dev/null 2>&1
+      ;;
+  esac
+}
+
+pkg_install_command() {
+  if [ "$#" -eq 0 ]; then
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian)
+      printf 'sudo apt update && sudo apt install -y'
+      ;;
+    *)
+      printf 'sudo dnf install -y'
+      ;;
+  esac
+  printf ' %s' "$@"
+  printf '\n'
+}
+
+run_pkg_install() {
+  if [ "$#" -eq 0 ]; then
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian)
+      sudo apt-get update
+      sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+      ;;
+    *)
+      sudo dnf install -y "$@"
+      ;;
+  esac
+}
+
+refuse_forced_real_install() {
+  if [ "${DISTRO_FORCED}" -eq 1 ] && [ "${DRY_RUN}" -eq 0 ]; then
+    die "XP_FORCE_DISTRO is set; refusing a real install so the host is not given the wrong package list."
+  fi
+}
+
 
 stdin_is_pipe() {
   [ -p /dev/fd/0 ] || [ -p /proc/self/fd/0 ]
@@ -219,7 +427,7 @@ If the login screen fails after reboot:
   3. sudo reboot
 
 Raw fallback:
-  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 
 EOF
 }
@@ -450,20 +658,39 @@ Install nvm for ${TARGET_USER}, then:
 missing_pkgs() {
   local p
   for p in "${REQUIRED_PKGS[@]}"; do
-    rpm -q "$p" >/dev/null 2>&1 || printf '%s\n' "$p"
+    pkg_installed "$p" || printf '%s\n' "$p"
   done
 }
 
 install_packages() {
-  local missing
-  missing="$(missing_pkgs | tr '\n' ' ')"
-  if [ -z "${missing// /}" ]; then
+  local -a missing=()
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] && missing+=("$p")
+  done < <(missing_pkgs)
+  if [ "${#missing[@]}" -eq 0 ]; then
     info "Required packages already installed"
     return 0
   fi
-  info "Installing packages: $missing"
-  # shellcheck disable=SC2086
-  run dnf install -y ${missing}
+  echo
+  echo "Missing ${PKG_LABEL} packages:"
+  for p in "${missing[@]}"; do
+    printf '  %s\n' "$p"
+    printf '    why: needed to build and run WelcomeXP / nody-greeter / LightDM\n'
+  done
+  echo
+  echo "Install them with this ${PKG_LABEL} command:"
+  echo
+  printf '  '
+  pkg_install_command "${missing[@]}"
+  echo
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "Dry-run: would run the command above"
+    return 0
+  fi
+  refuse_forced_real_install
+  info "Installing packages: ${missing[*]}"
+  run_pkg_install "${missing[@]}"
 }
 
 nody_is_built() {
@@ -486,8 +713,7 @@ build_nody() {
       install_packages
     else
       die "Build dependencies are not installed. Run:
-  sudo dnf install -y ${REQUIRED_PKGS[*]}
-then:
+  $(pkg_install_command "${REQUIRED_PKGS[@]}")then:
   ${SCRIPT_PATH} --build"
     fi
   fi
@@ -521,7 +747,7 @@ write_state() {
   mkdir -p "$BACKUP_DIR"
   cat > "$STATE_FILE" <<EOF
 BACKUP_TIME="$(date --iso-8601=seconds)"
-GDM_ENABLED="$(systemctl is-enabled gdm.service 2>/dev/null || true)"
+GDM_ENABLED="$(systemctl is-enabled ${GDM_SERVICE} 2>/dev/null || true)"
 LIGHTDM_ENABLED="$(systemctl is-enabled lightdm.service 2>/dev/null || true)"
 AS_SESSION="$(get_as_property Session || true)"
 AS_XSESSION="$(get_as_property XSession || true)"
@@ -646,16 +872,44 @@ selinux_relabel() {
   run restorecon -Rv /opt/nody-greeter /usr/bin/nody-greeter /usr/share/web-greeter /usr/share/xgreeters /etc/lightdm/web-greeter.yml /etc/lightdm/Xgreeter /etc/lightdm/lightdm.conf.d || true
 }
 
+set_default_display_manager() {
+  local bin="$1"
+  [ "$DISTRO" = debian ] || return 0
+  if [ -f /etc/X11/default-display-manager ]; then
+    backup_file /etc/X11/default-display-manager
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: printf %%s\n %s > /etc/X11/default-display-manager\n' "$bin"
+    return 0
+  fi
+  printf '%s\n' "$bin" > /etc/X11/default-display-manager
+}
+
+restore_default_display_manager() {
+  [ "$DISTRO" = debian ] || return 0
+  if [ -e "${BACKUP_DIR}/files/etc/X11/default-display-manager" ]; then
+    restore_file /etc/X11/default-display-manager
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: printf %%s\n %s > /etc/X11/default-display-manager\n' "$GDM_BIN"
+    return 0
+  fi
+  printf '%s\n' "$GDM_BIN" > /etc/X11/default-display-manager
+}
+
 switch_dm_to_lightdm() {
-  info "Enabling LightDM and disabling GDM for the next boot (current session stays on GDM)"
-  run systemctl disable gdm.service
+  info "Enabling LightDM and disabling ${GDM_UNIT} for the next boot (current session stays on the running display manager)"
+  set_default_display_manager "$LIGHTDM_BIN"
+  run systemctl disable "$GDM_SERVICE"
   run systemctl enable --force lightdm.service
 }
 
 switch_dm_to_gdm() {
-  info "Enabling GDM and disabling LightDM for the next boot (current session is not stopped)"
+  info "Enabling ${GDM_UNIT} and disabling LightDM for the next boot (current session is not stopped)"
+  restore_default_display_manager
   run systemctl disable lightdm.service
-  run systemctl enable --force gdm.service
+  run systemctl enable --force "$GDM_SERVICE"
 }
 
 do_install() {
@@ -767,7 +1021,7 @@ Reboot to return to GDM:
   sudo reboot
 
 Raw fallback if this script is missing:
-  sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+  sudo systemctl disable lightdm && sudo systemctl enable ${GDM_UNIT} --force && sudo reboot
 EOF
 }
 
@@ -868,14 +1122,14 @@ do_verify() {
     fail "AccountsService Session is '${as_session:-unknown}' (install sets xfce)"
   fi
   local gdm_en ldm_en gdm_act
-  gdm_en="$(systemctl is-enabled gdm.service 2>/dev/null || true)"
+  gdm_en="$(systemctl is-enabled ${GDM_SERVICE} 2>/dev/null || true)"
   ldm_en="$(systemctl is-enabled lightdm.service 2>/dev/null || true)"
-  gdm_act="$(systemctl is-active gdm.service 2>/dev/null || true)"
-  info "Display manager: gdm enabled=${gdm_en} active=${gdm_act}; lightdm enabled=${ldm_en}"
+  gdm_act="$(systemctl is-active ${GDM_SERVICE} 2>/dev/null || true)"
+  info "Display manager: ${GDM_UNIT} enabled=${gdm_en} active=${gdm_act}; lightdm enabled=${ldm_en}"
   if [ "$ldm_en" = enabled ] && [ "$gdm_en" != enabled ]; then
     pass "LightDM is enabled for the next boot; GDM is not"
   else
-    fail "LightDM is not the enabled display manager yet (current: gdm=${gdm_en}, lightdm=${ldm_en})"
+    fail "LightDM is not the enabled display manager yet (current: ${GDM_UNIT}=${gdm_en}, lightdm=${ldm_en})"
   fi
   if command -v lightdm >/dev/null 2>&1; then
     info "lightdm --show-config (effective settings):"
@@ -900,9 +1154,9 @@ prompt_install() {
   DO_STEP_FONTS=0
   DO_STEP_BUILD=0
   DO_STEP_ENABLE=0
-  if confirm "Install LightDM and nody-greeter build packages with dnf (sudo)?" y; then
+  if confirm "Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)?" y; then
     DO_STEP_PACKAGES=1
-    plan+=("Install LightDM and nody-greeter build packages with dnf (sudo)")
+    plan+=("Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)")
   fi
   if confirm "Fetch WelcomeXP v0.4.2 and nody-greeter 1.6.2 sources if they are not already present?" y; then
     DO_STEP_FETCH=1
@@ -1004,6 +1258,7 @@ parse_args() {
   done
 }
 
+init_distro
 parse_args "$@"
 
 if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && [ "$DO_REVERT" -eq 0 ] && [ "$DO_VERIFY" -eq 0 ] && [ "$DO_BUILD" -eq 0 ] && [ "$DO_SESSION" -eq 0 ]; then
@@ -1056,7 +1311,10 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
     info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
     info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
     info "Would set AccountsService session for ${TARGET_USER} to xfce"
-    info "Would: systemctl disable gdm.service"
+    if [ "$DISTRO" = debian ]; then
+      info "Would write /usr/sbin/lightdm to /etc/X11/default-display-manager"
+    fi
+    info "Would: systemctl disable ${GDM_SERVICE}"
     info "Would: systemctl enable --force lightdm.service"
     info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
   fi

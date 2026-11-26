@@ -1,6 +1,6 @@
 # xfce-xp-luna-automated-setup
 
-Idempotent installer that gives an XFCE session the B00merang **Windows XP Luna** look, a GNOME-like thin top panel, a always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
+Idempotent installer for **Fedora** and **Ubuntu/Debian** that gives an XFCE session the B00merang **Windows XP Luna** look, a GNOME-like thin top panel, a always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
 
 An optional extra step can replace GDM with a Windows XP Welcome login screen (WelcomeXP + nody-greeter + LightDM). That step is **not** part of plain `--install`.
 
@@ -8,7 +8,7 @@ The desktop install does **not** change GNOME settings. `sudo` is used for packa
 
 ## What it does
 
-- Checks required tools first and lists anything missing, with the Fedora package that provides it.
+- Checks required tools first. For each missing tool it prints the tool name, the exact package for the detected distro, and why it is needed, then one copy-paste install command (`sudo dnf install -y ...` on Fedora, `sudo apt update && sudo apt install -y ...` on Ubuntu) and a y/N prompt to run it.
 - Installs the required packages (unless you pass `--skip-packages`). See [Required packages](#required-packages).
 - Records a manifest of packages that were **not** already installed, so `--remove --purge-packages` can undo only those.
 - Downloads B00merang Windows XP theme and icon packs (release 3.1) into `~/.themes` and `~/.icons`.
@@ -43,7 +43,7 @@ Install, remove, and the login-screen options ask **y/N** before each step, prin
 ./install.sh --install
 ./install.sh --install --yes          # no prompts; answer yes to every step
 ./install.sh --dry-run                # same prompts, no changes
-./install.sh --skip-packages          # install without dnf
+./install.sh --skip-packages          # install without dnf/apt
 ./install.sh --verify                 # no prompts
 ./install.sh --remove
 ./install.sh --remove --dry-run
@@ -56,20 +56,22 @@ Install, remove, and the login-screen options ask **y/N** before each step, prin
 
 If stdin is not a terminal and you do not pass `--yes`, the script exits instead of hanging, unless you pipe answers in (`printf 'n\n...' | ./install.sh --dry-run`).
 
-On Fedora, `--install` asks for your sudo password only for `dnf` (after you confirm the plan). `--xp-login` and `--xp-login-revert` also need sudo. Neither one restarts the running display manager; reboot when you are ready.
+`--install` asks for your sudo password only for the package manager (after you confirm the plan): `dnf` on Fedora, `apt`/`apt-get` on Ubuntu. `--xp-login` and `--xp-login-revert` also need sudo. Neither one restarts the running display manager; reboot when you are ready.
+
+The distro is read from `/etc/os-release`. For tests only, you can set `XP_FORCE_DISTRO=ubuntu` or `XP_FORCE_DISTRO=fedora`; a real install is refused when that override does not match the host, so the wrong package manager is never used.
 
 ## Flags
 
 | Flag | Purpose |
 | --- | --- |
 | `--install` | Desktop install. Prompts before each step unless `--yes`. |
-| `--skip-packages` | Do not run `dnf`. Use this when the required packages are already installed. Still writes an empty package manifest if none exists. |
+| `--skip-packages` | Do not run `dnf` or `apt`. Use this when the required packages are already installed. Still writes an empty package manifest if none exists. |
 | `--verify` | Run the install verification table only (no prompts). Auto-fixes known wrong panel plugin-name aliases, and respawns the panel with `setsid -f xfce4-panel` if it is not running. |
 | `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. |
 | `--uninstall` | Same as `--remove`. |
 | `--dry-run` | Show the prompts and the plan for install (the default), `--remove`, `--xp-login`, or `--xp-login-revert`, and change nothing. |
 | `-y`, `--yes` | Answer yes to every prompt, including Proceed and destructive confirms. Use this for non-interactive runs. |
-| `--purge-packages` | With `--remove` only: `sudo dnf remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
+| `--purge-packages` | With `--remove` only: `sudo dnf remove` or `sudo apt-get remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
 | `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). Warns that this replaces GDM for GNOME too. |
 | `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. Confirms first; default is No. |
@@ -80,7 +82,9 @@ Verification also runs automatically at the end of every desktop install. A post
 
 ## Required packages
 
-Fedora `dnf` packages the installer installs (when you do not pass `--skip-packages`):
+### Fedora (`dnf`)
+
+Packages the installer installs (when you do not pass `--skip-packages`):
 
 | Package | Why |
 | --- | --- |
@@ -97,13 +101,35 @@ Fedora `dnf` packages the installer installs (when you do not pass `--skip-packa
 | `python3` | Icon scaling, monitors.xml matching, xfconf XML restore |
 | `systemd` | Provides `coredumpctl` for verification (already installed on Fedora Workstation; never added to the purge manifest) |
 
-`wmctrl` and `xdotool` are **not** required and are not installed. A preflight check at the start of install lists missing tools and the package that provides each one.
+`wmctrl` and `xdotool` are **not** required and are not installed. A preflight check at the start of install lists each missing tool, the exact package for this distro, why it is needed, and one ready-to-copy install command, then offers to run it (`[y/N]`).
+
+### Ubuntu / Debian (`apt`)
+
+| Package | Why |
+| --- | --- |
+| `xfce4`, `xfce4-goodies` | XFCE desktop (panel, window manager, Thunar, and the rest of the session) |
+| `plank` | Bottom dock |
+| `xfce4-whiskermenu-plugin` | Start/Activities-style menu on the top panel |
+| `xfce4-pulseaudio-plugin` | Volume plugin (`pulseaudio` is the panel `.desktop` basename) |
+| `xfce4-power-manager` | Power plugin and daemon |
+| `xfce4-notifyd` | Notification plugin and daemon |
+| `unzip`, `curl` | Download and extract the B00merang theme and icon zips |
+| `x11-xserver-utils` | Provides `xrandr` (and `xsetroot`) for the display layout |
+| `libgtk-3-bin` | Provides `gtk-update-icon-cache` |
+| `xfconf` | `xfconf-query` for theme, panel, and display settings |
+| `python3` | Icon scaling, monitors.xml matching, xfconf XML restore |
+
+Optional tools, if missing, are listed in preflight with their packages but are not in the preflight install command: `pulseaudio-utils` (`pactl`), `systemd-coredump` (`coredumpctl`), `x11-utils` (`xprop`), `efibootmgr`. `libglib2.0-bin` (`gsettings`) and `util-linux` (`setsid`) are usually already present.
+
+Ubuntu's display manager unit is `gdm3` (not `gdm`). Switching to LightDM also writes `/etc/X11/default-display-manager`. GNOME session files may be `gnome.desktop` or `ubuntu.desktop`.
 
 ### WelcomeXP / nody-greeter packages
 
-These are installed only by `--xp-login` (or menu item 4), not by plain `--install`:
+These are installed only by `--xp-login` (or menu item 4), not by plain `--install`.
 
-`lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
+Fedora: `lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
+
+Ubuntu / Debian: `lightdm`, `liblightdm-gobject-1-dev`, `gobject-introspection`, `libgirepository1.0-dev`, `python3-setuptools`, `libcairo2-dev`, `build-essential`, `libxcb1-dev`, `libx11-dev`, `libgtk-3-dev`, `x11-xserver-utils`, `git`, `patch`, `pkg-config`.
 
 Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm` is installed for your user, the script installs that Node version and leaves your nvm default unchanged.
 
@@ -119,7 +145,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Deletes `~/.config/autostart/plank.desktop` unless the backup had a pre-existing copy, which is restored.
 - Deletes the download cache in `~/.cache/xfce-xp-luna-setup`.
 - Stops Plank and restarts `xfce4-panel` with `setsid` if you are in an XFCE session.
-- With `--purge-packages`, runs `sudo dnf remove` only on packages recorded in the manifest.
+- With `--purge-packages`, runs `sudo dnf remove` or `sudo apt-get remove` only on packages recorded in the manifest.
 - Deletes `~/.local/bin/xfce-apply-display-layout`, its XFCE autostart entry, and the saved EDID layout profile.
 - If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted.
 
@@ -142,7 +168,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - No `coredumpctl` entries for `xfce4-panel`, `xfwm4`, `plank`, or `xfdesktop` since install start
 - The panel is set to `output-name=Primary` and a primary xrandr output exists
 - The top panel is on the primary monitor
-- **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
+- **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora (or Ubuntu/Debian) entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
 
 ## XP Welcome login screen
 
@@ -151,7 +177,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Installs the LightDM / nody-greeter build packages listed above
 - Clones [WelcomeXP v0.4.2](https://github.com/mshernandez5/WelcomeXP) and [nody-greeter 1.6.2](https://github.com/JezerM/nody-greeter) into `~/welcomexp-login` if that tree already exists, otherwise into `~/.cache/xfce-xp-luna-setup/welcomexp-login`
 - Copies optional Tahoma fonts from a local Proton or Wine fonts folder when found (Franklin Gothic `FRADMIT.TTF` is also copied if present). Microsoft font binaries are **not** included in this repository and are never downloaded
-- Builds nody-greeter with Node 18.20.8 via nvm, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon`, and enables LightDM for the next boot
+- Builds nody-greeter with Node 18.20.8 via nvm, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon` when SELinux is present, writes `/etc/X11/default-display-manager` on Ubuntu/Debian, and enables LightDM for the next boot (`gdm` on Fedora, `gdm3` on Ubuntu)
 
 GNOME stays installed. Switch the default session with `./install.sh --session gnome` or `--session xfce`.
 
@@ -171,17 +197,43 @@ Or, from this repo: `sudo ./install.sh --xp-login-revert` and then reboot.
 Raw fallback if the script is missing:
 
 ```bash
-sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot
+sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo reboot   # Fedora
+sudo systemctl disable lightdm && sudo systemctl enable gdm3 --force && sudo reboot  # Ubuntu
 ```
 
 ## Known issues
 
 - **GNOME 50 shell theme is not supported.** Do not enable the GNOME Shell user-theme extension with Windows XP Luna. The shell theme looks broken on GNOME 50. This installer never touches GNOME settings.
-- **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY (`Ctrl+Alt+F3`) or after a remote login run: `sudo systemctl restart gdm` (or `sudo systemctl restart lightdm` if LightDM is the active display manager).
-- **BIOS Fast Boot / "no boot drive".** A firmware "no boot drive" message after a reboot is a firmware-side issue, not something this script changes. In the motherboard firmware, disable Fast Boot / Ultra Fast Boot if the machine skips the Fedora UEFI entry. The verifier only *warns* if `efibootmgr` shows a legacy BBS device first in `BootOrder`; it never writes the boot order.
+- **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY (`Ctrl+Alt+F3`) or after a remote login run: `sudo systemctl restart gdm` on Fedora, `sudo systemctl restart gdm3` on Ubuntu, or `sudo systemctl restart lightdm` if LightDM is the active display manager.
+- **BIOS Fast Boot / "no boot drive".** A firmware "no boot drive" message after a reboot is a firmware-side issue, not something this script changes. In the motherboard firmware, disable Fast Boot / Ultra Fast Boot if the machine skips the Fedora (or Ubuntu) UEFI entry. The verifier only *warns* if `efibootmgr` shows a legacy BBS device first in `BootOrder`; it never writes the boot order.
 - **Wrong panel plugin names crash the panel.** Always use the `.desktop` basename (`pulseaudio`, `power-manager-plugin`). The module names `pulseaudio-plugin` and `xfce4powermanager` are wrong. The “Plugin X could not be loaded, remove it?” dialog’s **Quit** button kills the entire panel, not just the plugin. This script names plugins correctly and the verifier auto-fixes those aliases.
 - **Panel did not come back after a restart.** Start it with `setsid -f xfce4-panel`, not only `xfce4-panel -r` (`-r` does nothing if the process is already gone).
 - **Upstream 48px folder icons are missing** in B00merang Windows-XP icons 3.1, so Thunar (which often asks for 48px) would otherwise show a generic icon. The `Windows-XP-Jeff` override fills those sizes from the 128px XP yellow folder.
+
+## Running from the Ubuntu VM CD
+
+The refreshed ISO is labeled `XPSETUP` and uses Rock Ridge / Joliet names (so you get `install.sh`, not `INSTALL.SH`). In the Ubuntu VM, after the CD is updated:
+
+```bash
+# If the desktop already mounted it:
+cd /media/$USER/XPSETUP
+
+# Or mount it yourself:
+sudo mkdir -p /mnt/cdrom
+sudo mount /dev/sr0 /mnt/cdrom
+cd /mnt/cdrom
+
+chmod +x install.sh setup-xp-login.sh
+./install.sh
+```
+
+On a fresh Ubuntu GNOME box, preflight will list missing tools such as `curl` and `xfconf-query` with their Ubuntu packages (`curl`, `xfconf`) and print one command, for example:
+
+```bash
+sudo apt update && sudo apt install -y curl xfconf
+```
+
+Answer `y` to let the script run that command, or paste it yourself and re-run `./install.sh`. A tarball is also on the CD as `xfce-xp-luna-automated-setup.tar.gz` if you would rather copy it off and extract it.
 
 ## Credits and license
 
