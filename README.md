@@ -35,7 +35,8 @@ With no arguments this opens an interactive menu:
 3. Remove
 4. Install XP Welcome login screen
 5. Revert XP login to GDM
-6. Quit
+6. Apply the 5-second login stop-timeout fix
+7. Quit
 
 Install, remove, and the login-screen options ask **y/N** before each step, print a short summary, then ask `Proceed? [y/N]`. Theme, dock, panel, and package steps default to Yes if you press Enter. Destructive confirms (remove, `--purge-packages`, login-screen install or revert) default to No.
 
@@ -51,6 +52,7 @@ Install, remove, and the login-screen options ask **y/N** before each step, prin
 ./install.sh --xp-login
 ./install.sh --xp-login --dry-run
 ./install.sh --xp-login-revert
+./install.sh --xp-login-fast-stop
 ./install.sh --session xfce           # or gnome
 ```
 
@@ -74,7 +76,8 @@ The distro is read from `/etc/os-release`. For tests only, you can set `XP_FORCE
 | `--purge-packages` | With `--remove` only: `sudo dnf remove` or `sudo apt-get remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
 | `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). Warns that this replaces GDM for GNOME too. |
-| `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. Confirms first; default is No. |
+| `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. Confirms first; default is No. Also removes this project's 5-second login-session stop-timeout drop-in if it is present. |
+| `--xp-login-fast-stop` | Apply only the 5-second login-session stop-timeout fix (see [Black screen after typing your password](#black-screen-after-typing-your-password)). Needs sudo. Does not switch the display manager and does not need a reboot. |
 | `--session NAME` | Set the default session to `xfce` or `gnome` (AccountsService). Needs sudo. |
 | `--help` | Show usage. |
 
@@ -147,7 +150,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Stops Plank and restarts `xfce4-panel` with `setsid` if you are in an XFCE session.
 - With `--purge-packages`, runs `sudo dnf remove` or `sudo apt-get remove` only on packages recorded in the manifest.
 - Deletes `~/.local/bin/xfce-apply-display-layout`, its XFCE autostart entry, and the saved EDID layout profile.
-- If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted.
+- If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted. Revert also deletes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` when that file was written by this project, then runs `systemctl daemon-reload`.
 
 `--remove --dry-run` prints the same plan and exits without changing anything. After a real remove, a PASS/FAIL table confirms each item is gone (or correctly restored from the pre-install backup).
 
@@ -169,6 +172,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - The panel is set to `output-name=Primary` and a primary xrandr output exists
 - The top panel is on the primary monitor
 - **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora (or Ubuntu/Debian) entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
+- If the WelcomeXP login screen is installed, `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` exists, is marked as managed by this project, and sets `TimeoutStopSec=5s`
 
 ## XP Welcome login screen
 
@@ -178,6 +182,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Clones [WelcomeXP v0.4.2](https://github.com/mshernandez5/WelcomeXP) and [nody-greeter 1.6.2](https://github.com/JezerM/nody-greeter) into `~/welcomexp-login` if that tree already exists, otherwise into `~/.cache/xfce-xp-luna-setup/welcomexp-login`
 - Copies optional Tahoma fonts from a local Proton or Wine fonts folder when found (Franklin Gothic `FRADMIT.TTF` is also copied if present). Microsoft font binaries are **not** included in this repository and are never downloaded
 - Builds nody-greeter with Node 18.20.8 via nvm, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon` when SELinux is present, writes `/etc/X11/default-display-manager` on Ubuntu/Debian, and enables LightDM for the next boot (`gdm` on Fedora, `gdm3` on Ubuntu)
+- Writes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` (`TimeoutStopSec=5s`) and runs `systemctl daemon-reload`, so a stuck WelcomeXP greeter is force-killed after 5 seconds instead of the default 45 (see below). You are asked about this step; the default is Yes. The same fix can be applied on its own with `sudo ./setup-xp-login.sh --fast-stop` or `./install.sh --xp-login-fast-stop`
 
 GNOME stays installed. Switch the default session with `./install.sh --session gnome` or `--session xfce`.
 
@@ -201,9 +206,24 @@ sudo systemctl disable lightdm && sudo systemctl enable gdm --force && sudo rebo
 sudo systemctl disable lightdm && sudo systemctl enable gdm3 --force && sudo reboot  # Ubuntu
 ```
 
+### Black screen after typing your password
+
+If WelcomeXP is already installed and the screen stays black for about 45 seconds after you type your password, the greeter (`nody-greeter`) is hanging when LightDM stops its session. systemd then waits the default 45-second stop timeout before it force-kills `session-cN.scope`.
+
+A full `--xp-login` install (this version and later) writes a systemd prefix drop-in at `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` with `TimeoutStopSec=5s` and reloads systemd. To apply only that fix on a machine that already has the login screen:
+
+```bash
+sudo ./setup-xp-login.sh --fast-stop
+```
+
+Or, from this repo: `./install.sh --xp-login-fast-stop`. No reboot is required; the next login uses the shorter timeout. This drop-in applies to every `session-*.scope`, so a program that will not close on logout is also force-closed after 5 seconds.
+
+`./setup-xp-login.sh --verify` checks that the file exists and contains `TimeoutStopSec=5s`. If it is missing, the check is reported as a failure.
+
 ## Known issues
 
 - **GNOME 50 shell theme is not supported.** Do not enable the GNOME Shell user-theme extension with Windows XP Luna. The shell theme looks broken on GNOME 50. This installer never touches GNOME settings.
+- **Black screen after typing your password (~45s).** After a WelcomeXP login, nody-greeter can hang on SIGTERM and systemd waits 45 seconds before killing the greeter session. The 5-second stop-timeout drop-in above fixes this. See [Black screen after typing your password](#black-screen-after-typing-your-password).
 - **Logout black screen.** If logging out of XFCE (or switching sessions) leaves a black screen, from another TTY (`Ctrl+Alt+F3`) or after a remote login run: `sudo systemctl restart gdm` on Fedora, `sudo systemctl restart gdm3` on Ubuntu, or `sudo systemctl restart lightdm` if LightDM is the active display manager.
 - **BIOS Fast Boot / "no boot drive".** A firmware "no boot drive" message after a reboot is a firmware-side issue, not something this script changes. In the motherboard firmware, disable Fast Boot / Ultra Fast Boot if the machine skips the Fedora (or Ubuntu) UEFI entry. The verifier only *warns* if `efibootmgr` shows a legacy BBS device first in `BootOrder`; it never writes the boot order.
 - **Wrong panel plugin names crash the panel.** Always use the `.desktop` basename (`pulseaudio`, `power-manager-plugin`). The module names `pulseaudio-plugin` and `xfce4powermanager` are wrong. The “Plugin X could not be loaded, remove it?” dialog’s **Quit** button kills the entire panel, not just the plugin. This script names plugins correctly and the verifier auto-fixes those aliases.

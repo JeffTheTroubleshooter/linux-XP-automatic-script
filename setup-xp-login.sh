@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -48,6 +48,9 @@ WELCOMEXP_TAG="v0.4.2"
 NODY_REPO="https://github.com/JezerM/nody-greeter.git"
 NODY_TAG="1.6.2"
 DROPIN="/etc/lightdm/lightdm.conf.d/99-welcomexp.conf"
+SESSION_SCOPE_DROPIN_DIR="/etc/systemd/system/session-.scope.d"
+SESSION_SCOPE_DROPIN="${SESSION_SCOPE_DROPIN_DIR}/10-fast-stop.conf"
+SESSION_SCOPE_MARK="Managed by xfce-xp-luna-automated-setup (setup-xp-login.sh)"
 THEME_DEST="/usr/share/web-greeter/themes/WelcomeXP"
 WEB_GREETER_YML="/etc/lightdm/web-greeter.yml"
 NODY_BIN="/opt/nody-greeter/nody-greeter"
@@ -76,6 +79,7 @@ DO_REVERT=0
 DO_VERIFY=0
 DO_BUILD=0
 DO_SESSION=0
+DO_FAST_STOP=0
 DRY_RUN=0
 PURGE=0
 ASSUME_YES=0
@@ -86,6 +90,7 @@ DO_STEP_FETCH=1
 DO_STEP_FONTS=1
 DO_STEP_BUILD=1
 DO_STEP_ENABLE=1
+DO_STEP_FAST_STOP=1
 
 usage() {
   cat <<EOF
@@ -101,6 +106,7 @@ Usage:
   ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
   ${SCRIPT_NAME} --session NAME  Set the user's default session to xfce or gnome
   ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
+  ${SCRIPT_NAME} --fast-stop     Apply only the 5s login-session stop-timeout fix (sudo)
   ${SCRIPT_NAME} -y, --yes       Answer yes to every prompt (non-interactive)
 
 Clones WelcomeXP ${WELCOMEXP_TAG} and nody-greeter ${NODY_TAG} at install
@@ -119,6 +125,8 @@ plan, and changes nothing. --verify does not prompt.
 
 This script never restarts the running display manager.
 After install or revert, reboot when you are ready.
+--fast-stop does not switch the display manager and does not need a reboot;
+the next login uses the shorter stop timeout.
 
 If the login screen fails after reboot: Ctrl+Alt+F3, log in, then:
   sudo ${SCRIPT_PATH} --revert
@@ -836,6 +844,69 @@ EOF
   chmod 644 "$DROPIN"
 }
 
+session_scope_dropin_body() {
+  cat <<EOF
+# ${SESSION_SCOPE_MARK}.
+# Revert with: sudo ${SCRIPT_PATH} --revert
+#
+# nody-greeter (WelcomeXP) can trap on SIGTERM when LightDM stops the
+# greeter session, so systemd waits the default 45s TimeoutStopSec on
+# session-cN.scope and the display stays black. This prefix drop-in
+# applies to every session-*.scope and force-kills a stuck scope after 5s.
+# Programs that do not exit on logout are also force-closed after 5s.
+[Scope]
+TimeoutStopSec=5s
+EOF
+}
+
+session_scope_dropin_is_ours() {
+  local f="${1:-$SESSION_SCOPE_DROPIN}"
+  [ -f "$f" ] || return 1
+  grep -qF "$SESSION_SCOPE_MARK" "$f"
+}
+
+session_scope_dropin_is_correct() {
+  session_scope_dropin_is_ours || return 1
+  grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "$SESSION_SCOPE_DROPIN"
+}
+
+write_session_scope_dropin() {
+  if [ -e "$SESSION_SCOPE_DROPIN" ] && ! session_scope_dropin_is_ours; then
+    warn "${SESSION_SCOPE_DROPIN} exists and was not written by this script; leaving it unchanged"
+    return 0
+  fi
+  info "Writing ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s for session-*.scope)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: write %s and systemctl daemon-reload
+' "$SESSION_SCOPE_DROPIN"
+    session_scope_dropin_body | sed 's/^/    /'
+    return 0
+  fi
+  mkdir -p "$SESSION_SCOPE_DROPIN_DIR"
+  session_scope_dropin_body > "$SESSION_SCOPE_DROPIN"
+  chmod 644 "$SESSION_SCOPE_DROPIN"
+  run systemctl daemon-reload
+}
+
+remove_session_scope_dropin() {
+  if [ ! -e "$SESSION_SCOPE_DROPIN" ]; then
+    info "${SESSION_SCOPE_DROPIN} is already absent"
+    return 0
+  fi
+  if ! session_scope_dropin_is_ours; then
+    warn "${SESSION_SCOPE_DROPIN} exists and was not written by this script; leaving it in place"
+    return 0
+  fi
+  info "Removing ${SESSION_SCOPE_DROPIN}"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: rm -f %s; rmdir --ignore-fail-on-non-empty %s; systemctl daemon-reload\n' "$SESSION_SCOPE_DROPIN" "$SESSION_SCOPE_DROPIN_DIR"
+    return 0
+  fi
+  rm -f "$SESSION_SCOPE_DROPIN"
+  rmdir --ignore-fail-on-non-empty "$SESSION_SCOPE_DROPIN_DIR" 2>/dev/null || true
+  run systemctl daemon-reload
+}
+
 install_theme() {
   [ -f "${WELCOMEXP_SRC}/index.html" ] || die "Missing WelcomeXP sources at ${WELCOMEXP_SRC}"
   info "Installing WelcomeXP theme to ${THEME_DEST}"
@@ -919,7 +990,7 @@ do_install() {
   if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
     ensure_node18
   fi
-  if [ "$DO_STEP_ENABLE" -eq 0 ] && [ "$DO_STEP_BUILD" -eq 0 ] && [ "$DO_STEP_PACKAGES" -eq 0 ] && [ "$DO_STEP_FETCH" -eq 0 ] && [ "$DO_STEP_FONTS" -eq 0 ]; then
+  if [ "$DO_STEP_ENABLE" -eq 0 ] && [ "$DO_STEP_BUILD" -eq 0 ] && [ "$DO_STEP_PACKAGES" -eq 0 ] && [ "$DO_STEP_FETCH" -eq 0 ] && [ "$DO_STEP_FONTS" -eq 0 ] && [ "$DO_STEP_FAST_STOP" -eq 0 ]; then
     info "No install steps selected"
     return 0
   fi
@@ -953,6 +1024,11 @@ do_install() {
     switch_dm_to_lightdm
   else
     info "Skipped enabling LightDM (you declined that step)."
+  fi
+  if [ "$DO_STEP_FAST_STOP" -eq 1 ]; then
+    write_session_scope_dropin
+  fi
+  if [ "$DO_STEP_ENABLE" -eq 0 ]; then
     return 0
   fi
   cat <<EOF
@@ -992,6 +1068,7 @@ do_revert() {
     info "Removing ${DROPIN}"
     run rm -f "$DROPIN"
   fi
+  remove_session_scope_dropin
   if [ -f "$STATE_FILE" ]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
@@ -1098,6 +1175,13 @@ do_verify() {
   else
     fail "${DROPIN} not present (until install)"
   fi
+  if session_scope_dropin_is_correct; then
+    pass "${SESSION_SCOPE_DROPIN} sets TimeoutStopSec=5s"
+  elif [ -f "$SESSION_SCOPE_DROPIN" ]; then
+    fail "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or was not written by this script"
+  else
+    fail "${SESSION_SCOPE_DROPIN} missing (until install or --fast-stop)"
+  fi
   if [ -f "$WEB_GREETER_YML" ]; then
     if theme_is_welcomexp; then
       pass "${WEB_GREETER_YML} theme is WelcomeXP"
@@ -1154,6 +1238,7 @@ prompt_install() {
   DO_STEP_FONTS=0
   DO_STEP_BUILD=0
   DO_STEP_ENABLE=0
+  DO_STEP_FAST_STOP=0
   if confirm "Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)?" y; then
     DO_STEP_PACKAGES=1
     plan+=("Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)")
@@ -1174,6 +1259,11 @@ prompt_install() {
     DO_STEP_ENABLE=1
     plan+=("Install the greeter and WelcomeXP theme, and enable LightDM (replaces GDM on next boot)")
   fi
+  printf '%s\n' "The WelcomeXP greeter can hang for about 45 seconds after you type your password (a black screen) because systemd waits that long before force-killing a stuck login session. A 5-second stop timeout fixes that. It applies to every login session, so programs that will not close on logout are also force-closed after 5 seconds."
+  if confirm "Write a systemd drop-in so stuck login sessions are force-closed after 5 seconds instead of 45?" y; then
+    DO_STEP_FAST_STOP=1
+    plan+=("Write ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s) and reload systemd")
+  fi
   printf '%s\n' '' 'Summary of chosen steps:'
   if [ "${#plan[@]}" -eq 0 ]; then
     print_plan_lines
@@ -1192,7 +1282,7 @@ prompt_revert() {
     info "Cancelled. Nothing was changed."
     exit 0
   fi
-  plan+=("Enable GDM, disable LightDM, and restore backed-up login configs")
+  plan+=("Enable GDM, disable LightDM, restore backed-up login configs, and remove this script's 5s session stop-timeout drop-in if present")
   if [ "$PURGE" -eq 1 ]; then
     if confirm "Also remove the installed nody-greeter binary and WelcomeXP theme?" n; then
       plan+=("Purge nody-greeter and the WelcomeXP theme")
@@ -1203,6 +1293,40 @@ prompt_revert() {
   printf '%s\n' '' 'Summary of chosen steps:'
   print_plan_lines "${plan[@]}"
   confirm_proceed || exit 0
+}
+
+prompt_fast_stop() {
+  local plan=()
+  require_prompts_ok
+  printf '%s\n' '' "The WelcomeXP greeter can hang for about 45 seconds after you type your password (a black screen) because systemd waits that long before force-killing a stuck login session."
+  printf '%s\n' "This writes ${SESSION_SCOPE_DROPIN} with TimeoutStopSec=5s and reloads systemd. It does not switch the display manager and does not need a reboot."
+  printf '%s\n' "It applies to every login session, so programs that will not close on logout are also force-closed after 5 seconds."
+  if ! confirm "Write the 5-second login-session stop-timeout drop-in and reload systemd?" y; then
+    info "Cancelled. Nothing was changed."
+    exit 0
+  fi
+  plan+=("Write ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s) and systemctl daemon-reload")
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || exit 0
+}
+
+do_fast_stop() {
+  require_root --fast-stop
+  write_session_scope_dropin
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "Dry run complete. The drop-in was not written."
+    return 0
+  fi
+  cat <<EOF
+
+5-second login-session stop timeout applied.
+The running display manager was not restarted, and no reboot is required.
+The next login will use the shorter timeout if the WelcomeXP greeter hangs.
+Revert with: sudo ${SCRIPT_PATH} --revert
+Or remove only this file (if it still has this script's header) and run:
+  sudo rm -f ${SESSION_SCOPE_DROPIN} && sudo systemctl daemon-reload
+EOF
 }
 
 menu() {
@@ -1217,7 +1341,8 @@ WelcomeXP login setup ${VERSION}
   2) Verify
   3) Revert to GDM (needs sudo)
   4) Build nody-greeter only
-  5) Quit
+  5) Apply the 5-second login stop-timeout fix (needs sudo)
+  6) Quit
 EOF
   local choice
   read -r -p "Choose: " choice
@@ -1226,7 +1351,8 @@ EOF
     2) DO_VERIFY=1 ;;
     3) DO_REVERT=1 ;;
     4) DO_BUILD=1 ;;
-    5|q|Q) exit 0 ;;
+    5) DO_FAST_STOP=1 ;;
+    6|q|Q) exit 0 ;;
     *) die "Invalid choice" ;;
   esac
 }
@@ -1246,6 +1372,7 @@ parse_args() {
       -y|--yes) ASSUME_YES=1 ;;
       --build|build) DO_BUILD=1 ;;
       --purge) PURGE=1 ;;
+      --fast-stop) DO_FAST_STOP=1 ;;
       --session)
         DO_SESSION=1
         shift
@@ -1261,7 +1388,11 @@ parse_args() {
 init_distro
 parse_args "$@"
 
-if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && [ "$DO_REVERT" -eq 0 ] && [ "$DO_VERIFY" -eq 0 ] && [ "$DO_BUILD" -eq 0 ] && [ "$DO_SESSION" -eq 0 ]; then
+if [ "$DO_FAST_STOP" -eq 1 ] && [ "$DO_REVERT" -eq 1 ]; then
+  die "--fast-stop cannot be combined with --revert"
+fi
+
+if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && [ "$DO_REVERT" -eq 0 ] && [ "$DO_VERIFY" -eq 0 ] && [ "$DO_BUILD" -eq 0 ] && [ "$DO_SESSION" -eq 0 ] && [ "$DO_FAST_STOP" -eq 0 ]; then
   DO_INSTALL=1
 fi
 
@@ -1274,6 +1405,9 @@ if [ "$DO_INSTALL" -eq 1 ]; then
 fi
 if [ "$DO_REVERT" -eq 1 ]; then
   prompt_revert
+fi
+if [ "$DO_FAST_STOP" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ]; then
+  prompt_fast_stop
 fi
 if [ "$DO_BUILD" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ]; then
   require_prompts_ok
@@ -1318,6 +1452,9 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
     info "Would: systemctl enable --force lightdm.service"
     info "Would NOT restart the running display manager. A reboot would start WelcomeXP."
   fi
+  if [ "$DO_STEP_FAST_STOP" -eq 1 ]; then
+    info "Would write ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s) and run systemctl daemon-reload"
+  fi
   [ -f "$XFCE_DESKTOP" ] && info "XFCE session exists: $XFCE_DESKTOP" || warn "Missing $XFCE_DESKTOP"
   [ -f "$GNOME_DESKTOP" ] && info "GNOME session exists: $GNOME_DESKTOP" || warn "Missing $GNOME_DESKTOP"
   exit 0
@@ -1326,5 +1463,8 @@ fi
 [ "$DO_BUILD" -eq 1 ] && build_nody
 [ "$DO_INSTALL" -eq 1 ] && do_install
 [ "$DO_REVERT" -eq 1 ] && do_revert
+[ "$DO_FAST_STOP" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && do_fast_stop
 [ "$DO_SESSION" -eq 1 ] && { require_root --session; set_user_session "$SESSION_NAME"; info "Session set to ${SESSION_NAME}. WelcomeXP will use this on the next login."; }
-[ "$DO_VERIFY" -eq 1 ] && do_verify
+if [ "$DO_VERIFY" -eq 1 ]; then
+  do_verify
+fi

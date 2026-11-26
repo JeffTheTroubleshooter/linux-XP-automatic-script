@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
@@ -32,6 +32,8 @@ LAYOUT_SRC="${SCRIPT_DIR}/files/xfce-apply-display-layout"
 XP_LOGIN_SCRIPT="${SCRIPT_DIR}/setup-xp-login.sh"
 XP_LOGIN_MARKER="${BACKUP_ROOT}/xp-login-installed"
 XP_LOGIN_DROPIN="/etc/lightdm/lightdm.conf.d/99-welcomexp.conf"
+SESSION_SCOPE_DROPIN="/etc/systemd/system/session-.scope.d/10-fast-stop.conf"
+SESSION_SCOPE_MARK="Managed by xfce-xp-luna-automated-setup (setup-xp-login.sh)"
 CLOCK_FMT='%a %b %-d %-I:%M:%S %p'
 CLOCK_FONT='Noto Sans 10'
 CLOCK_TOOLTIP='%A, %B %-d, %Y'
@@ -58,6 +60,7 @@ DO_UNINSTALL=0
 DO_INSTALL=0
 DO_XP_LOGIN=0
 DO_XP_LOGIN_REVERT=0
+DO_XP_LOGIN_FAST_STOP=0
 DO_SESSION=0
 SESSION_NAME=""
 RESET_DOCK=0
@@ -124,6 +127,9 @@ Usage:
   ${SCRIPT_NAME} --xp-login-revert
                                 Switch the login screen back to GDM (sudo;
                                 does not restart the running DM)
+  ${SCRIPT_NAME} --xp-login-fast-stop
+                                Apply only the 5s login-session stop-timeout
+                                fix (sudo; no display-manager change, no reboot)
   ${SCRIPT_NAME} --session NAME Set the default session to xfce or gnome (sudo)
   ${SCRIPT_NAME} --dry-run      Show the install (or other action's) plan only
   ${SCRIPT_NAME} -y, --yes      Answer yes to every prompt (non-interactive)
@@ -1525,7 +1531,7 @@ cmd_xp_login() {
       log "Cancelled. Nothing was changed."
       return 0
     fi
-    plan+=("Install LightDM + nody-greeter + WelcomeXP and enable LightDM for the next boot")
+    plan+=("Install LightDM + nody-greeter + WelcomeXP, enable LightDM for the next boot, and write the 5s login-session stop-timeout drop-in")
     printf '%s\n' '' 'Summary of chosen steps:'
     print_plan_lines "${plan[@]}"
     confirm_proceed || return 0
@@ -1555,7 +1561,7 @@ cmd_xp_login_revert() {
     log "Cancelled. Nothing was changed."
     return 0
   fi
-  plan+=("Disable LightDM, enable GDM for the next boot, and restore backed-up login configs")
+  plan+=("Disable LightDM, enable GDM for the next boot, restore backed-up login configs, and remove this script's 5s session stop-timeout drop-in if present")
   printf '%s\n' '' 'Summary of chosen steps:'
   print_plan_lines "${plan[@]}"
   confirm_proceed || return 0
@@ -1568,6 +1574,30 @@ cmd_xp_login_revert() {
   fi
   run_xp_login_script --yes --revert
   rm -f "${XP_LOGIN_MARKER}"
+}
+
+cmd_xp_login_fast_stop() {
+  local -a plan=()
+  require_prompts_ok
+  log "The WelcomeXP greeter can hang for about 45 seconds after you type your password (a black screen) because systemd waits that long before force-killing a stuck login session."
+  log "This writes ${SESSION_SCOPE_DROPIN} with TimeoutStopSec=5s and reloads systemd. It does not switch the display manager and does not need a reboot."
+  log "It applies to every login session, so programs that will not close on logout are also force-closed after 5 seconds."
+  if ! confirm "Write the 5-second login-session stop-timeout drop-in and reload systemd?" y; then
+    log "Cancelled. Nothing was changed."
+    return 0
+  fi
+  plan+=("Write ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s) and systemctl daemon-reload")
+  printf '%s\n' '' 'Summary of chosen steps:'
+  print_plan_lines "${plan[@]}"
+  confirm_proceed || return 0
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  [dry-run] sudo %s --fast-stop\n' "${XP_LOGIN_SCRIPT}"
+    if [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]]; then
+      bash "${XP_LOGIN_SCRIPT}" --yes --fast-stop --dry-run || true
+    fi
+    return 0
+  fi
+  run_xp_login_script --yes --fast-stop
 }
 
 cmd_session() {
@@ -2190,6 +2220,11 @@ cmd_verify_removed() {
   else
     pass_fail "XP login drop-in removed" 1 "absent"
   fi
+  if [[ -e "${SESSION_SCOPE_DROPIN}" ]] && grep -qF "${SESSION_SCOPE_MARK}" "${SESSION_SCOPE_DROPIN}"; then
+    pass_fail "login stop-timeout drop-in removed" 0 "${SESSION_SCOPE_DROPIN} still present"
+  else
+    pass_fail "login stop-timeout drop-in removed" 1 "absent or not this script's file"
+  fi
 
   printf '%s\n' '------------------------'
   if [[ "${FAILS}" -eq 0 ]]; then
@@ -2225,7 +2260,7 @@ cmd_remove() {
     xp_login_warning
     if confirm "Also revert the XP Welcome login screen to GDM? (does not restart the running display manager)" n; then
       DO_STEP_LOGIN_REVERT=1
-      plan+=("Revert the XP Welcome login screen to GDM (next boot)")
+      plan+=("Revert the XP Welcome login screen to GDM (next boot) and remove this script's 5s session stop-timeout drop-in if present")
     fi
   fi
 
@@ -2519,6 +2554,17 @@ cmd_verify() {
   verify_primary_and_panel
   verify_boot_order
 
+  if xp_login_is_installed; then
+    if [[ -f "${SESSION_SCOPE_DROPIN}" ]] && grep -qF "${SESSION_SCOPE_MARK}" "${SESSION_SCOPE_DROPIN}" \
+      && grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "${SESSION_SCOPE_DROPIN}"; then
+      pass_fail "login stop-timeout drop-in" 1 "${SESSION_SCOPE_DROPIN} sets TimeoutStopSec=5s"
+    elif [[ -f "${SESSION_SCOPE_DROPIN}" ]]; then
+      pass_fail "login stop-timeout drop-in" 0 "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or is not this script's file"
+    else
+      pass_fail "login stop-timeout drop-in" 0 "missing — run: sudo ${XP_LOGIN_SCRIPT} --fast-stop"
+    fi
+  fi
+
   printf '%s\n' '------------'
   if [[ "${FAILS}" -eq 0 ]]; then
     printf 'RESULT: ALL CHECKS PASSED\n'
@@ -2672,17 +2718,19 @@ show_menu() {
     '  3) Remove' \
     '  4) Install XP Welcome login screen' \
     '  5) Revert XP login to GDM' \
-    '  6) Quit' \
+    '  6) Apply the 5-second login stop-timeout fix' \
+    '  7) Quit' \
     ''
-  printf 'Select [1-6]: '
-  IFS= read -r choice || choice=6
+  printf 'Select [1-7]: '
+  IFS= read -r choice || choice=7
   case "${choice}" in
     1) DO_INSTALL=1 ;;
     2) VERIFY_ONLY=1 ;;
     3) DO_UNINSTALL=1 ;;
     4) DO_XP_LOGIN=1 ;;
     5) DO_XP_LOGIN_REVERT=1 ;;
-    6|q|Q|"") log "Quit"; exit 0 ;;
+    6) DO_XP_LOGIN_FAST_STOP=1 ;;
+    7|q|Q|"") log "Quit"; exit 0 ;;
     *) die "Invalid choice: ${choice}" ;;
   esac
 }
@@ -2708,6 +2756,7 @@ else
       --reset-dock)     RESET_DOCK=1; shift ;;
       --xp-login)       DO_XP_LOGIN=1; shift ;;
       --xp-login-revert) DO_XP_LOGIN_REVERT=1; shift ;;
+      --xp-login-fast-stop) DO_XP_LOGIN_FAST_STOP=1; shift ;;
       --session)
         DO_SESSION=1
         shift
@@ -2722,7 +2771,7 @@ else
 fi
 
 # --dry-run with no other action is an install plan (prompts + no changes).
-if [[ "${DRY_RUN}" -eq 1 && "${DO_INSTALL}" -eq 0 && "${DO_UNINSTALL}" -eq 0 && "${DO_XP_LOGIN}" -eq 0 && "${DO_XP_LOGIN_REVERT}" -eq 0 && "${DO_SESSION}" -eq 0 && "${VERIFY_ONLY}" -eq 0 ]]; then
+if [[ "${DRY_RUN}" -eq 1 && "${DO_INSTALL}" -eq 0 && "${DO_UNINSTALL}" -eq 0 && "${DO_XP_LOGIN}" -eq 0 && "${DO_XP_LOGIN_REVERT}" -eq 0 && "${DO_XP_LOGIN_FAST_STOP}" -eq 0 && "${DO_SESSION}" -eq 0 && "${VERIFY_ONLY}" -eq 0 ]]; then
   DO_INSTALL=1
 fi
 if [[ "${PURGE_PACKAGES}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
@@ -2734,8 +2783,11 @@ actions=0
 [[ "${VERIFY_ONLY}" -eq 1 ]] && actions=$((actions + 1))
 [[ "${DO_UNINSTALL}" -eq 1 ]] && actions=$((actions + 1))
 # --xp-login may be combined with --install; --session may be combined with --xp-login.
-if [[ "${DO_XP_LOGIN_REVERT}" -eq 1 && ( "${DO_INSTALL}" -eq 1 || "${DO_XP_LOGIN}" -eq 1 || "${DO_UNINSTALL}" -eq 1 ) ]]; then
-  die "--xp-login-revert cannot be combined with --install, --xp-login, or --remove"
+if [[ "${DO_XP_LOGIN_REVERT}" -eq 1 && ( "${DO_INSTALL}" -eq 1 || "${DO_XP_LOGIN}" -eq 1 || "${DO_UNINSTALL}" -eq 1 || "${DO_XP_LOGIN_FAST_STOP}" -eq 1 ) ]]; then
+  die "--xp-login-revert cannot be combined with --install, --xp-login, --xp-login-fast-stop, or --remove"
+fi
+if [[ "${DO_XP_LOGIN_FAST_STOP}" -eq 1 && ( "${DO_INSTALL}" -eq 1 || "${DO_XP_LOGIN}" -eq 1 || "${DO_UNINSTALL}" -eq 1 ) ]]; then
+  die "--xp-login-fast-stop cannot be combined with --install, --xp-login, or --remove"
 fi
 if [[ "${actions}" -gt 1 ]]; then
   die "Use only one of --install, --verify, or --remove"
@@ -2747,6 +2799,10 @@ if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
 fi
 if [[ "${DO_XP_LOGIN_REVERT}" -eq 1 ]]; then
   cmd_xp_login_revert
+  exit $?
+fi
+if [[ "${DO_XP_LOGIN_FAST_STOP}" -eq 1 ]]; then
+  cmd_xp_login_fast_stop
   exit $?
 fi
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
@@ -2770,4 +2826,4 @@ if [[ "${DO_SESSION}" -eq 1 ]]; then
   exit $?
 fi
 # menu option 1 (DO_INSTALL already handled) — should not reach here
-die "No action selected. Use --install, --verify, --remove, --xp-login, or --help."
+die "No action selected. Use --install, --verify, --remove, --xp-login, --xp-login-fast-stop, or --help."
