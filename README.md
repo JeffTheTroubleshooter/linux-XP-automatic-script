@@ -130,11 +130,11 @@ Ubuntu's display manager unit is `gdm3` (not `gdm`). Switching to LightDM also w
 
 These are installed only by `--xp-login` (or menu item 4), not by plain `--install`.
 
-Fedora: `lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
+Fedora: `lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `curl`, `ca-certificates`, `xz`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
 
-Ubuntu / Debian: `lightdm`, `liblightdm-gobject-1-dev`, `gobject-introspection`, `libgirepository1.0-dev`, `python3-setuptools`, `libcairo2-dev`, `build-essential`, `libxcb1-dev`, `libx11-dev`, `libgtk-3-dev`, `x11-xserver-utils`, `git`, `patch`, `pkg-config`.
+Ubuntu / Debian: `lightdm`, `liblightdm-gobject-1-dev`, `gobject-introspection`, `libgirepository1.0-dev`, `python3`, `python3-setuptools`, `libcairo2-dev`, `build-essential`, `libxcb1-dev`, `libx11-dev`, `libgtk-3-dev`, `x11-xserver-utils`, `git`, `curl`, `ca-certificates`, `xz-utils`, `patch`, `pkg-config`.
 
-Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm` is installed for your user, the script installs that Node version and leaves your nvm default unchanged.
+Node 18.20.8 is required to build nody-greeter 1.6.2. If that Node version (and nvm) is missing, the script asks before installing **nvm v0.41.0** into `~/.nvm` (or `/root/.nvm` when the install runs as root) from the official [nvm-sh](https://github.com/nvm-sh/nvm) install script, then runs `nvm install 18.20.8` and leaves the nvm default alias unchanged. The prompt defaults to Yes and `--yes` answers yes. The Node 18.20.8 linux-x64 tarball is about 23 MB; the nvm install script is about 20 KB. If you decline, the script prints a clear error and stops. A marker file is written under `~/.cache/xfce-xp-luna-setup/` only when this script installed nvm, so revert can optionally remove that nvm copy and will not touch a pre-existing one.
 
 ## Remove
 
@@ -150,7 +150,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Stops Plank and restarts `xfce4-panel` with `setsid` if you are in an XFCE session.
 - With `--purge-packages`, runs `sudo dnf remove` or `sudo apt-get remove` only on packages recorded in the manifest.
 - Deletes `~/.local/bin/xfce-apply-display-layout`, its XFCE autostart entry, and the saved EDID layout profile.
-- If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted. Revert also deletes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` when that file was written by this project, then runs `systemctl daemon-reload`.
+- If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted. Revert also deletes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` when that file was written by this project, then runs `systemctl daemon-reload`. If this script installed nvm, you are asked whether to remove that nvm directory (default No). `sudo ./setup-xp-login.sh --revert --purge-nvm` removes it non-interactively; a plain `--yes --revert` leaves nvm in place.
 
 `--remove --dry-run` prints the same plan and exits without changing anything. After a real remove, a PASS/FAIL table confirms each item is gone (or correctly restored from the pre-install backup).
 
@@ -181,7 +181,7 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If it is missing and `nvm`
 - Installs the LightDM / nody-greeter build packages listed above
 - Clones [WelcomeXP v0.4.2](https://github.com/mshernandez5/WelcomeXP) and [nody-greeter 1.6.2](https://github.com/JezerM/nody-greeter) into `~/welcomexp-login` if that tree already exists, otherwise into `~/.cache/xfce-xp-luna-setup/welcomexp-login`
 - Copies optional Tahoma fonts from a local Proton or Wine fonts folder when found (Franklin Gothic `FRADMIT.TTF` is also copied if present). Microsoft font binaries are **not** included in this repository and are never downloaded
-- Builds nody-greeter with Node 18.20.8 via nvm, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon` when SELinux is present, writes `/etc/X11/default-display-manager` on Ubuntu/Debian, and enables LightDM for the next boot (`gdm` on Fedora, `gdm3` on Ubuntu)
+- If Node 18.20.8 or nvm is missing, offers to install nvm v0.41.0 and Node 18.20.8 as described above, then builds nody-greeter, installs the theme, writes `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` (`greeter-session=nody-greeter`, `user-session=xfce`, autologin off), sets AccountsService, runs `restorecon` when SELinux is present, writes `/etc/X11/default-display-manager` on Ubuntu/Debian, and enables LightDM for the next boot (`gdm` on Fedora, `gdm3` on Ubuntu). An existing nody-greeter checkout (including one left in `/root/.cache/xfce-xp-luna-setup/welcomexp-login` from an earlier root run) is reused instead of cloned again
 - Writes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` (`TimeoutStopSec=5s`) and runs `systemctl daemon-reload`, so a stuck WelcomeXP greeter is force-killed after 5 seconds instead of the default 45 (see below). You are asked about this step; the default is Yes. The same fix can be applied on its own with `sudo ./setup-xp-login.sh --fast-stop` or `./install.sh --xp-login-fast-stop`
 
 GNOME stays installed. Switch the default session with `./install.sh --session gnome` or `--session xfce`.

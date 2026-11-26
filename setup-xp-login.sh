@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -59,6 +59,10 @@ XGREETER="/etc/lightdm/Xgreeter"
 XFCE_DESKTOP="/usr/share/xsessions/xfce.desktop"
 GNOME_DESKTOP="/usr/share/wayland-sessions/gnome.desktop"
 NODE_VERSION="18.20.8"
+NVM_VERSION="0.41.0"
+NVM_INSTALL_URL="https://raw.githubusercontent.com/nvm-sh/nvm/v${NVM_VERSION}/install.sh"
+NVM_INSTALL_SCRIPT_SIZE="20 KB"
+NODE_TARBALL_SIZE="23 MB"
 DEFAULT_SESSION="xfce"
 # Package lists, PKG_MGR, and GDM_UNIT are set by init_distro.
 REQUIRED_PKGS=()
@@ -91,6 +95,9 @@ DO_STEP_FONTS=1
 DO_STEP_BUILD=1
 DO_STEP_ENABLE=1
 DO_STEP_FAST_STOP=1
+DO_STEP_NVM=1
+NVM_PROMPT_DONE=0
+PURGE_NVM=0
 
 usage() {
   cat <<EOF
@@ -106,6 +113,7 @@ Usage:
   ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
   ${SCRIPT_NAME} --session NAME  Set the user's default session to xfce or gnome
   ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
+  ${SCRIPT_NAME} --purge-nvm     With --revert, also remove nvm if this script installed it
   ${SCRIPT_NAME} --fast-stop     Apply only the 5s login-session stop-timeout fix (sudo)
   ${SCRIPT_NAME} -y, --yes       Answer yes to every prompt (non-interactive)
 
@@ -215,6 +223,7 @@ apply_login_package_lists() {
         liblightdm-gobject-1-dev
         gobject-introspection
         libgirepository1.0-dev
+        python3
         python3-setuptools
         libcairo2-dev
         build-essential
@@ -223,6 +232,9 @@ apply_login_package_lists() {
         libgtk-3-dev
         x11-xserver-utils
         git
+        curl
+        ca-certificates
+        xz-utils
         patch
         pkg-config
       )
@@ -239,12 +251,16 @@ apply_login_package_lists() {
         lightdm-gobject
         lightdm-gobject-devel
         gobject-introspection-devel
+        python3
         python3-setuptools
         cairo-devel
         gcc
         gcc-c++
         make
         git
+        curl
+        ca-certificates
+        xz
         patch
         pkgconf-pkg-config
         libxcb-devel
@@ -531,6 +547,7 @@ set_user_session() {
 }
 
 fetch_sources() {
+  adopt_existing_root_cache
   if [ "$DRY_RUN" -eq 0 ]; then
     mkdir -p "$BASE_DIR"
   fi
@@ -630,20 +647,140 @@ copy_welcome_fonts() {
   fi
 }
 
-ensure_node18() {
-  local home nvmsh current
-  home="$(user_home)"
-  nvmsh="${home}/.nvm/nvm.sh"
-  if [ -x "$(node_prefix)/bin/node" ]; then
-    info "Node ${NODE_VERSION} already available at $(node_prefix)"
+nvm_dir() {
+  printf '%s/.nvm' "$(user_home)"
+}
+
+nvm_marker_path() {
+  printf '%s/.cache/xfce-xp-luna-setup/nvm-installed-by-script' "$(user_home)"
+}
+
+nvm_was_installed_by_script() {
+  local marker
+  marker="$(nvm_marker_path)"
+  [ -f "$marker" ] || return 1
+  grep -qF "NVM_DIR=$(nvm_dir)" "$marker" 2>/dev/null || grep -qF "$(nvm_dir)" "$marker"
+}
+
+write_nvm_marker() {
+  local marker dir
+  marker="$(nvm_marker_path)"
+  dir="$(dirname "$marker")"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: write marker %s (nvm at %s, nvm v%s, Node %s)\n' "$marker" "$(nvm_dir)" "$NVM_VERSION" "$NODE_VERSION"
     return 0
   fi
-  if [ ! -s "$nvmsh" ]; then
-    die "Node ${NODE_VERSION} is not installed for ${TARGET_USER}, and nvm was not found at ${nvmsh}.
+  mkdir -p "$dir"
+  cat > "$marker" <<EOF
+# Managed by ${SCRIPT_PATH}. Remove with: sudo ${SCRIPT_PATH} --revert --purge-nvm
+NVM_DIR=$(nvm_dir)
+NVM_VERSION=${NVM_VERSION}
+NODE_VERSION=${NODE_VERSION}
+TARGET_USER=${TARGET_USER}
+EOF
+  if is_root && [ "$TARGET_USER" != root ]; then
+    chown "$TARGET_USER:" "$marker" 2>/dev/null || true
+  fi
+}
+
+node_missing_error() {
+  die "Node ${NODE_VERSION} is not installed for ${TARGET_USER}, and nvm was not found at $(nvm_dir)/nvm.sh.
 Install nvm for ${TARGET_USER}, then:
   nvm install ${NODE_VERSION}
 (leave your nvm default unchanged), and re-run this script."
+}
+
+explain_nvm_install() {
+  cat <<EOF
+
+Node ${NODE_VERSION} is required to build nody-greeter ${NODY_TAG}, and nvm was not found at $(nvm_dir)/nvm.sh.
+
+This will:
+  - Install nvm v${NVM_VERSION} into $(nvm_dir) for ${TARGET_USER}, using the official nvm-sh install script (${NVM_INSTALL_URL}, about ${NVM_INSTALL_SCRIPT_SIZE})
+  - Then install Node ${NODE_VERSION} with nvm (official linux-x64 tarball, about ${NODE_TARBALL_SIZE}) and leave the nvm default alias unchanged
+
+EOF
+}
+
+prompt_nvm_install() {
+  explain_nvm_install
+  if confirm "Install nvm v${NVM_VERSION} and Node ${NODE_VERSION} for ${TARGET_USER}?" y; then
+    DO_STEP_NVM=1
+    NVM_PROMPT_DONE=1
+    return 0
   fi
+  DO_STEP_NVM=0
+  NVM_PROMPT_DONE=1
+  return 1
+}
+
+ensure_nvm_prereq_packages() {
+  local -a need=()
+  have curl || need+=(curl)
+  case "${DISTRO}" in
+    debian)
+      pkg_installed ca-certificates || need+=(ca-certificates)
+      pkg_installed xz-utils || need+=(xz-utils)
+      ;;
+    *)
+      pkg_installed ca-certificates || need+=(ca-certificates)
+      pkg_installed xz || need+=(xz)
+      ;;
+  esac
+  if [ "${#need[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: install prerequisite packages for nvm/Node: %s\n' "${need[*]}"
+    printf '  '
+    pkg_install_command "${need[@]}"
+    return 0
+  fi
+  if is_root; then
+    info "Installing prerequisite packages for nvm/Node: ${need[*]}"
+    refuse_forced_real_install
+    run_pkg_install "${need[@]}"
+  else
+    die "curl (and xz/ca-certificates) are needed to install nvm and Node ${NODE_VERSION}. Install them with:
+  $(pkg_install_command "${need[@]}")then re-run this script."
+  fi
+}
+
+install_nvm_official() {
+  local home dir install_sh
+  home="$(user_home)"
+  dir="$(nvm_dir)"
+  info "Installing nvm v${NVM_VERSION} for ${TARGET_USER} into ${dir} (official nvm-sh script, nvm default is not changed)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: curl -fsSL %s -o <temp> and run it as %s with NVM_DIR=%s PROFILE=/dev/null\n' "$NVM_INSTALL_URL" "$TARGET_USER" "$dir"
+    return 0
+  fi
+  ensure_nvm_prereq_packages
+  have curl || die "curl is required to download nvm v${NVM_VERSION} from ${NVM_INSTALL_URL}"
+  install_sh="$(mktemp)"
+  if ! curl -fsSL "$NVM_INSTALL_URL" -o "$install_sh"; then
+    rm -f "$install_sh"
+    die "Failed to download nvm v${NVM_VERSION} from ${NVM_INSTALL_URL}"
+  fi
+  chmod 755 "$install_sh"
+  mkdir -p "$dir"
+  if is_root && [ "$TARGET_USER" != root ]; then
+    chown "$TARGET_USER:" "$dir"
+  fi
+  # PROFILE=/dev/null skips editing bashrc; this script sources nvm.sh directly.
+  if ! run_as_target env NVM_DIR="$dir" PROFILE=/dev/null NPM_CONFIG_PREFIX= npm_config_prefix= bash "$install_sh"; then
+    rm -f "$install_sh"
+    die "nvm v${NVM_VERSION} install script failed for ${TARGET_USER}"
+  fi
+  rm -f "$install_sh"
+  [ -s "${dir}/nvm.sh" ] || die "nvm install finished but ${dir}/nvm.sh is missing"
+  write_nvm_marker
+}
+
+install_node_with_nvm() {
+  local home dir
+  home="$(user_home)"
+  dir="$(nvm_dir)"
   info "Installing Node ${NODE_VERSION} with nvm for ${TARGET_USER} (nvm default is left unchanged)"
   if [ "$DRY_RUN" -eq 1 ]; then
     printf 'WOULD: nvm install %s, then restore the previous nvm default alias\n' "$NODE_VERSION"
@@ -651,6 +788,7 @@ Install nvm for ${TARGET_USER}, then:
   fi
   run_as_target bash -c '
     set -euo pipefail
+    unset NPM_CONFIG_PREFIX npm_config_prefix 2>/dev/null || true
     export NVM_DIR="$1"
     # shellcheck disable=SC1091
     . "$1/nvm.sh"
@@ -659,8 +797,88 @@ Install nvm for ${TARGET_USER}, then:
     if [ -n "$current" ] && [ "$current" != "N/A" ]; then
       nvm alias default "$current" >/dev/null
     fi
-  ' bash "${home}/.nvm" "$NODE_VERSION"
+  ' bash "$dir" "$NODE_VERSION"
   [ -x "$(node_prefix)/bin/node" ] || die "nvm install finished but $(node_prefix)/bin/node is missing"
+}
+
+remove_script_nvm() {
+  local dir marker
+  dir="$(nvm_dir)"
+  marker="$(nvm_marker_path)"
+  if ! nvm_was_installed_by_script; then
+    info "No nvm marker at ${marker}; leaving ${dir} in place"
+    return 0
+  fi
+  info "Removing nvm at ${dir} (installed by this script)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: rm -rf %s %s\n' "$dir" "$marker"
+    return 0
+  fi
+  rm -rf "$dir"
+  rm -f "$marker"
+}
+
+# If an earlier root run already cloned sources under /root/.cache, reuse
+# that tree so a re-run does not start a second checkout. When the target
+# user is not root, move and chown the tree into that user's cache.
+adopt_existing_root_cache() {
+  local root_cache user_cache
+  root_cache="/root/.cache/xfce-xp-luna-setup/welcomexp-login"
+  [ -f "${root_cache}/nody-greeter/package.json" ] || [ -d "${root_cache}/nody-greeter/.git" ] || return 0
+  user_cache="$(user_home)/.cache/xfce-xp-luna-setup/welcomexp-login"
+  if [ "$root_cache" = "$user_cache" ]; then
+    return 0
+  fi
+  if [ -f "${user_cache}/nody-greeter/package.json" ] || [ -d "${user_cache}/nody-greeter/.git" ]; then
+    info "WelcomeXP sources already present at ${user_cache}; leaving ${root_cache} in place"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: move %s -> %s and chown to %s\n' "$root_cache" "$user_cache" "$TARGET_USER"
+    BASE_DIR="$user_cache"
+    WELCOMEXP_SRC="${BASE_DIR}/WelcomeXP"
+    NODY_SRC="${BASE_DIR}/nody-greeter"
+    BACKUP_DIR="${BASE_DIR}/backup"
+    STATE_FILE="${BACKUP_DIR}/state.env"
+    return 0
+  fi
+  if ! is_root; then
+    warn "An earlier root checkout exists at ${root_cache}, but this run is not root and cannot move it. Re-run with sudo to reuse it, or leave it and clone a new copy for ${TARGET_USER}."
+    return 0
+  fi
+  info "Moving existing WelcomeXP sources from ${root_cache} to ${user_cache}"
+  mkdir -p "$(dirname "$user_cache")"
+  mv "$root_cache" "$user_cache"
+  chown -R "$TARGET_USER:" "$(dirname "$user_cache")"
+  BASE_DIR="$user_cache"
+  WELCOMEXP_SRC="${BASE_DIR}/WelcomeXP"
+  NODY_SRC="${BASE_DIR}/nody-greeter"
+  BACKUP_DIR="${BASE_DIR}/backup"
+  STATE_FILE="${BACKUP_DIR}/state.env"
+}
+
+ensure_node18() {
+  local nvmsh
+  nvmsh="$(nvm_dir)/nvm.sh"
+  if [ -x "$(node_prefix)/bin/node" ]; then
+    info "Node ${NODE_VERSION} already available at $(node_prefix)"
+    return 0
+  fi
+  if [ ! -s "$nvmsh" ]; then
+    if [ "$DO_STEP_NVM" -eq 0 ]; then
+      node_missing_error
+    fi
+    if [ "$NVM_PROMPT_DONE" -eq 0 ]; then
+      if ! prompt_nvm_install; then
+        node_missing_error
+      fi
+    fi
+    if [ "$DO_STEP_NVM" -eq 0 ]; then
+      node_missing_error
+    fi
+    install_nvm_official
+  fi
+  install_node_with_nvm
 }
 
 missing_pkgs() {
@@ -1005,9 +1223,7 @@ do_install() {
   require_root install
   [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
   [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
-  if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
-    ensure_node18
-  fi
+  [ "$DO_STEP_PACKAGES" -eq 1 ] && install_packages
   if [ "$DO_STEP_ENABLE" -eq 0 ] && [ "$DO_STEP_BUILD" -eq 0 ] && [ "$DO_STEP_PACKAGES" -eq 0 ] && [ "$DO_STEP_FETCH" -eq 0 ] && [ "$DO_STEP_FONTS" -eq 0 ] && [ "$DO_STEP_FAST_STOP" -eq 0 ]; then
     info "No install steps selected"
     return 0
@@ -1026,7 +1242,6 @@ do_install() {
     backup_file "$GNOME_DESKTOP"
     backup_file "$DROPIN"
   fi
-  [ "$DO_STEP_PACKAGES" -eq 1 ] && install_packages
   if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
     build_nody
   fi
@@ -1095,6 +1310,9 @@ do_revert() {
       set_user_session "$AS_SESSION" || warn "Could not restore AccountsService session"
     fi
   fi
+  if [ "$PURGE_NVM" -eq 1 ]; then
+    remove_script_nvm
+  fi
   if [ "$PURGE" -eq 1 ]; then
     info "Purging nody-greeter and the WelcomeXP theme"
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1153,7 +1371,7 @@ do_verify() {
   if [ -x "$(node_prefix)/bin/node" ]; then
     pass "Node ${NODE_VERSION} available at $(node_prefix)"
   else
-    fail "Node ${NODE_VERSION} missing for ${TARGET_USER}"
+    fail "Node ${NODE_VERSION} missing for ${TARGET_USER} (install or --build will offer to install nvm v${NVM_VERSION} and Node ${NODE_VERSION})"
   fi
   local missing
   missing="$(missing_pkgs | tr '\n' ' ')"
@@ -1259,6 +1477,7 @@ prompt_install() {
   DO_STEP_BUILD=0
   DO_STEP_ENABLE=0
   DO_STEP_FAST_STOP=0
+  DO_STEP_NVM=0
   if confirm "Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)?" y; then
     DO_STEP_PACKAGES=1
     plan+=("Install LightDM and nody-greeter build packages with ${PKG_MGR} (sudo)")
@@ -1278,6 +1497,11 @@ prompt_install() {
   if confirm "Install the greeter and WelcomeXP theme, and enable LightDM for the next boot? This replaces GDM for XFCE and GNOME until you revert." n; then
     DO_STEP_ENABLE=1
     plan+=("Install the greeter and WelcomeXP theme, and enable LightDM (replaces GDM on next boot)")
+  fi
+  if { [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; } && [ ! -x "$(node_prefix)/bin/node" ] && [ "$NVM_PROMPT_DONE" -eq 0 ]; then
+    if prompt_nvm_install; then
+      plan+=("Install nvm v${NVM_VERSION} into $(nvm_dir) and Node ${NODE_VERSION} for ${TARGET_USER} (~${NODE_TARBALL_SIZE})")
+    fi
   fi
   printf '%s\n' "The WelcomeXP greeter can hang for about 45 seconds after you type your password (a black screen) because systemd waits that long before force-killing a stuck login session. A 5-second stop timeout fixes that. It applies to every login session, so programs that will not close on logout are also force-closed after 5 seconds."
   if confirm "Write a systemd drop-in so stuck login sessions are force-closed after 5 seconds instead of 45?" y; then
@@ -1308,6 +1532,16 @@ prompt_revert() {
       plan+=("Purge nody-greeter and the WelcomeXP theme")
     else
       PURGE=0
+    fi
+  fi
+  if nvm_was_installed_by_script; then
+    if [ "$ASSUME_YES" -eq 1 ] && [ "$PURGE_NVM" -eq 0 ] && [ "$PURGE" -eq 0 ]; then
+      info "Leaving nvm at $(nvm_dir) in place (pass --purge-nvm to remove the copy this script installed)"
+    elif confirm "Also remove nvm at $(nvm_dir)? This script installed it for ${TARGET_USER}." n; then
+      PURGE_NVM=1
+      plan+=("Remove nvm at $(nvm_dir) (installed by this script)")
+    else
+      PURGE_NVM=0
     fi
   fi
   printf '%s\n' '' 'Summary of chosen steps:'
@@ -1392,6 +1626,7 @@ parse_args() {
       -y|--yes) ASSUME_YES=1 ;;
       --build|build) DO_BUILD=1 ;;
       --purge) PURGE=1 ;;
+      --purge-nvm) PURGE_NVM=1 ;;
       --fast-stop) DO_FAST_STOP=1 ;;
       --session)
         DO_SESSION=1
@@ -1453,10 +1688,20 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
     info "Packages already present"
   fi
   if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
-    if nody_is_built; then
-      info "Would install already-built nody-greeter from ${NODY_SRC}/build/unpacked"
+    if [ ! -x "$(node_prefix)/bin/node" ] && [ "$DO_STEP_NVM" -eq 0 ]; then
+      info "Would stop: Node ${NODE_VERSION} is missing and nvm install was declined"
     else
-      info "Would build nody-greeter with Node ${NODE_VERSION}, then install it"
+      if [ ! -x "$(node_prefix)/bin/node" ]; then
+        if [ ! -s "$(nvm_dir)/nvm.sh" ]; then
+          info "Would install nvm v${NVM_VERSION} into $(nvm_dir) for ${TARGET_USER} from ${NVM_INSTALL_URL} (about ${NVM_INSTALL_SCRIPT_SIZE})"
+        fi
+        info "Would nvm install ${NODE_VERSION} (about ${NODE_TARBALL_SIZE}) and leave the nvm default unchanged"
+      fi
+      if nody_is_built; then
+        info "Would install already-built nody-greeter from ${NODY_SRC}/build/unpacked"
+      else
+        info "Would build nody-greeter with Node ${NODE_VERSION}, then install it"
+      fi
     fi
   fi
   if [ "$DO_STEP_ENABLE" -eq 1 ]; then

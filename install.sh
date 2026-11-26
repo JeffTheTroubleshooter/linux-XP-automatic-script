@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.5.0"
+VERSION="1.6.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 THEME_GTK="Windows XP Luna"
@@ -80,6 +80,7 @@ DO_STEP_DISPLAY=0
 DO_STEP_XP_LOGIN=0
 DO_STEP_PURGE=0
 DO_STEP_LOGIN_REVERT=0
+DO_STEP_PURGE_NVM=0
 SKIP_XP_LOGIN_PROMPTS=0
 
 # Package lists, PKG_MGR, GDM_UNIT, and GNOME_DESKTOP are set by init_distro.
@@ -487,6 +488,7 @@ apply_distro_package_lists() {
         liblightdm-gobject-1-dev
         gobject-introspection
         libgirepository1.0-dev
+        python3
         python3-setuptools
         libcairo2-dev
         build-essential
@@ -495,6 +497,9 @@ apply_distro_package_lists() {
         libgtk-3-dev
         x11-xserver-utils
         git
+        curl
+        ca-certificates
+        xz-utils
         patch
         pkg-config
       )
@@ -527,12 +532,16 @@ apply_distro_package_lists() {
         lightdm-gobject
         lightdm-gobject-devel
         gobject-introspection-devel
+        python3
         python3-setuptools
         cairo-devel
         gcc
         gcc-c++
         make
         git
+        curl
+        ca-certificates
+        xz
         patch
         pkgconf-pkg-config
         libxcb-devel
@@ -1512,13 +1521,41 @@ xp_login_is_installed() {
 }
 
 run_xp_login_script() {
+  local invoker="${SUDO_USER:-${USER:-}}"
   [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]] || die "Missing ${XP_LOGIN_SCRIPT}"
   chmod +x "${XP_LOGIN_SCRIPT}" 2>/dev/null || true
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     bash "${XP_LOGIN_SCRIPT}" --dry-run "$@"
     return $?
   fi
-  sudo bash "${XP_LOGIN_SCRIPT}" "$@"
+  # Avoid nested sudo: `sudo ./install.sh` then `sudo bash setup-xp-login.sh`
+  # would set SUDO_USER=root and look for nvm under /root/.nvm.
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ -n "${invoker}" && "${invoker}" != root ]]; then
+      env SUDO_USER="${invoker}" bash "${XP_LOGIN_SCRIPT}" "$@"
+    else
+      bash "${XP_LOGIN_SCRIPT}" "$@"
+    fi
+  else
+    sudo bash "${XP_LOGIN_SCRIPT}" "$@"
+  fi
+}
+
+xp_login_nvm_marker_present() {
+  local home_dir
+  [[ -f "${HOME}/.cache/xfce-xp-luna-setup/nvm-installed-by-script" ]] && return 0
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != root ]]; then
+    home_dir="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+    [[ -n "${home_dir}" && -f "${home_dir}/.cache/xfce-xp-luna-setup/nvm-installed-by-script" ]] && return 0
+  fi
+  if [[ "$(id -u)" -eq 0 && -f /root/.cache/xfce-xp-luna-setup/nvm-installed-by-script ]]; then
+    return 0
+  fi
+  # May require sudo to see a root-owned marker from a prior run.
+  if have sudo && sudo -n test -f /root/.cache/xfce-xp-luna-setup/nvm-installed-by-script 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 cmd_xp_login() {
@@ -1562,17 +1599,24 @@ cmd_xp_login_revert() {
     return 0
   fi
   plan+=("Disable LightDM, enable GDM for the next boot, restore backed-up login configs, and remove this script's 5s session stop-timeout drop-in if present")
+  local -a revert_args=(--yes --revert)
+  if xp_login_nvm_marker_present; then
+    if confirm "Also remove the nvm copy this script installed (only if the login script wrote its marker)?" n; then
+      revert_args+=(--purge-nvm)
+      plan+=("Remove nvm if this script installed it")
+    fi
+  fi
   printf '%s\n' '' 'Summary of chosen steps:'
   print_plan_lines "${plan[@]}"
   confirm_proceed || return 0
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '  [dry-run] sudo %s --revert\n' "${XP_LOGIN_SCRIPT}"
+    printf '  [dry-run] sudo %s %s\n' "${XP_LOGIN_SCRIPT}" "${revert_args[*]}"
     if [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]]; then
-      bash "${XP_LOGIN_SCRIPT}" --yes --revert --dry-run || bash "${XP_LOGIN_SCRIPT}" --yes --dry-run --revert || true
+      bash "${XP_LOGIN_SCRIPT}" --dry-run "${revert_args[@]}" || true
     fi
     return 0
   fi
-  run_xp_login_script --yes --revert
+  run_xp_login_script "${revert_args[@]}"
   rm -f "${XP_LOGIN_MARKER}"
 }
 
@@ -1622,13 +1666,17 @@ remove_xp_login_if_installed() {
     fi
     return 0
   fi
+  local -a args=(--yes --revert)
+  if [[ "${DO_STEP_PURGE_NVM:-0}" -eq 1 ]]; then
+    args+=(--purge-nvm)
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    printf '  [dry-run] sudo %s --revert   (restore GDM; does not restart the running DM)\n' "${XP_LOGIN_SCRIPT}"
+    printf '  [dry-run] sudo %s %s   (restore GDM; does not restart the running DM)\n' "${XP_LOGIN_SCRIPT}" "${args[*]}"
     printf '  [dry-run] delete %s\n' "${XP_LOGIN_MARKER}"
     return 0
   fi
   log "WelcomeXP login was installed; reverting to GDM"
-  run_xp_login_script --revert || warn "Could not revert WelcomeXP login; you can run: sudo ${XP_LOGIN_SCRIPT} --revert"
+  run_xp_login_script "${args[@]}" || warn "Could not revert WelcomeXP login; you can run: sudo ${XP_LOGIN_SCRIPT} --revert"
   rm -f "${XP_LOGIN_MARKER}"
 }
 
@@ -2261,6 +2309,12 @@ cmd_remove() {
     if confirm "Also revert the XP Welcome login screen to GDM? (does not restart the running display manager)" n; then
       DO_STEP_LOGIN_REVERT=1
       plan+=("Revert the XP Welcome login screen to GDM (next boot) and remove this script's 5s session stop-timeout drop-in if present")
+      if xp_login_nvm_marker_present; then
+        if confirm "Also remove the nvm copy this script installed?" n; then
+          DO_STEP_PURGE_NVM=1
+          plan+=("Remove nvm if this script installed it")
+        fi
+      fi
     fi
   fi
 
