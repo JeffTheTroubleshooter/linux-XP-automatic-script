@@ -870,15 +870,33 @@ session_scope_dropin_is_correct() {
   grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "$SESSION_SCOPE_DROPIN"
 }
 
+# True when the file already has only [Scope] / TimeoutStopSec=5s (the unofficial
+# fix) so install or --fast-stop can replace it with this script's managed copy.
+session_scope_dropin_is_unofficial_equivalent() {
+  [ -f "$SESSION_SCOPE_DROPIN" ] || return 1
+  session_scope_dropin_is_ours && return 1
+  awk '
+    /^[[:space:]]*$/ { next }
+    /^[[:space:]]*#/ { next }
+    /^\[Scope\][[:space:]]*$/ { seen_scope=1; next }
+    /^TimeoutStopSec=5s[[:space:]]*$/ { seen_timeout=1; next }
+    { bad=1 }
+    END { exit (seen_scope && seen_timeout && !bad) ? 0 : 1 }
+  ' "$SESSION_SCOPE_DROPIN"
+}
+
 write_session_scope_dropin() {
   if [ -e "$SESSION_SCOPE_DROPIN" ] && ! session_scope_dropin_is_ours; then
-    warn "${SESSION_SCOPE_DROPIN} exists and was not written by this script; leaving it unchanged"
-    return 0
+    if session_scope_dropin_is_unofficial_equivalent; then
+      info "Replacing the existing 5s drop-in at ${SESSION_SCOPE_DROPIN} with this script's managed copy"
+    else
+      warn "${SESSION_SCOPE_DROPIN} exists and was not written by this script; leaving it unchanged"
+      return 0
+    fi
   fi
   info "Writing ${SESSION_SCOPE_DROPIN} (TimeoutStopSec=5s for session-*.scope)"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: write %s and systemctl daemon-reload
-' "$SESSION_SCOPE_DROPIN"
+    printf 'WOULD: write %s and systemctl daemon-reload\n' "$SESSION_SCOPE_DROPIN"
     session_scope_dropin_body | sed 's/^/    /'
     return 0
   fi
@@ -1177,10 +1195,12 @@ do_verify() {
   fi
   if session_scope_dropin_is_correct; then
     pass "${SESSION_SCOPE_DROPIN} sets TimeoutStopSec=5s"
-  elif [ -f "$SESSION_SCOPE_DROPIN" ]; then
-    fail "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or was not written by this script"
-  else
+  elif [ ! -f "$SESSION_SCOPE_DROPIN" ]; then
     fail "${SESSION_SCOPE_DROPIN} missing (until install or --fast-stop)"
+  elif session_scope_dropin_is_unofficial_equivalent || grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "$SESSION_SCOPE_DROPIN"; then
+    fail "${SESSION_SCOPE_DROPIN} has TimeoutStopSec=5s but was not written by this script (run sudo ${SCRIPT_PATH} --fast-stop to adopt it)"
+  else
+    fail "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or has unexpected content"
   fi
   if [ -f "$WEB_GREETER_YML" ]; then
     if theme_is_welcomexp; then

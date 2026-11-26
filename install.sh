@@ -2558,10 +2558,12 @@ cmd_verify() {
     if [[ -f "${SESSION_SCOPE_DROPIN}" ]] && grep -qF "${SESSION_SCOPE_MARK}" "${SESSION_SCOPE_DROPIN}" \
       && grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "${SESSION_SCOPE_DROPIN}"; then
       pass_fail "login stop-timeout drop-in" 1 "${SESSION_SCOPE_DROPIN} sets TimeoutStopSec=5s"
-    elif [[ -f "${SESSION_SCOPE_DROPIN}" ]]; then
-      pass_fail "login stop-timeout drop-in" 0 "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or is not this script's file"
-    else
+    elif [[ ! -f "${SESSION_SCOPE_DROPIN}" ]]; then
       pass_fail "login stop-timeout drop-in" 0 "missing — run: sudo ${XP_LOGIN_SCRIPT} --fast-stop"
+    elif grep -Eq '^TimeoutStopSec=5s[[:space:]]*$' "${SESSION_SCOPE_DROPIN}"; then
+      pass_fail "login stop-timeout drop-in" 0 "has TimeoutStopSec=5s but was not written by this script — run: sudo ${XP_LOGIN_SCRIPT} --fast-stop"
+    else
+      pass_fail "login stop-timeout drop-in" 0 "${SESSION_SCOPE_DROPIN} exists but is missing TimeoutStopSec=5s or has unexpected content"
     fi
   fi
 
