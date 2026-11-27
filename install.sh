@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.9.0"
+VERSION="1.10.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -738,6 +738,7 @@ apply_distro_package_lists() {
         git
         curl
         ca-certificates
+        tar
         xz-utils
         patch
         pkg-config
@@ -780,6 +781,7 @@ apply_distro_package_lists() {
         git
         curl
         ca-certificates
+        tar
         xz
         patch
         pkgconf-pkg-config

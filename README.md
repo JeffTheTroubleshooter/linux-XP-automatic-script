@@ -130,9 +130,11 @@ Ubuntu's display manager unit is `gdm3` (not `gdm`). Switching to LightDM also w
 
 These are installed only by `--xp-login` (or menu item 4), not by plain `--install`.
 
-Fedora: `lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `curl`, `ca-certificates`, `xz`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
+Fedora: `lightdm`, `lightdm-gobject`, `lightdm-gobject-devel`, `gobject-introspection-devel`, `python3`, `python3-setuptools`, `cairo-devel`, `gcc`, `gcc-c++`, `make`, `git`, `curl`, `ca-certificates`, `tar`, `xz`, `patch`, `pkgconf-pkg-config`, `libxcb-devel`, `libX11-devel`, `gtk3-devel`, `xsetroot`.
 
-Ubuntu / Debian: `lightdm`, `liblightdm-gobject-1-dev`, `gobject-introspection`, `libgirepository1.0-dev`, `python3`, `python3-setuptools`, `libcairo2-dev`, `build-essential`, `libxcb1-dev`, `libx11-dev`, `libgtk-3-dev`, `x11-xserver-utils`, `git`, `curl`, `ca-certificates`, `xz-utils`, `patch`, `pkg-config`.
+Ubuntu / Debian: `lightdm`, `liblightdm-gobject-1-dev`, `gobject-introspection`, `libgirepository1.0-dev`, `python3`, `python3-setuptools`, `libcairo2-dev`, `build-essential`, `libxcb1-dev`, `libx11-dev`, `libgtk-3-dev`, `x11-xserver-utils`, `git`, `curl`, `ca-certificates`, `tar`, `xz-utils`, `patch`, `pkg-config`.
+
+`setup-xp-login.sh` (and `--xp-login`) now runs a command preflight before any clone or build: it checks `command -v` for every tool the chosen steps need (`git`, `curl`, `tar`, `xz`, `python3`, `make`, `gcc`, `g++`, `pkg-config`) and installs the matching packages first. The full package list is also installed before `git clone`. unzip and rsync are not used by this login script, so they are not in that list.
 
 Node 18.20.8 is required to build nody-greeter 1.6.2. If that Node version (and nvm) is missing, the script asks before installing **nvm v0.41.0** into `~/.nvm` (or `/root/.nvm` when the install runs as root) from the official [nvm-sh](https://github.com/nvm-sh/nvm) install script, then runs `nvm install 18.20.8` and leaves the nvm default alias unchanged. The prompt defaults to Yes and `--yes` answers yes. The Node 18.20.8 linux-x64 tarball is about 23 MB; the nvm install script is about 20 KB. If you decline, the script prints a clear error and stops. A marker file is written under `~/.cache/xfce-xp-luna-setup/` only when this script installed nvm, so revert can optionally remove that nvm copy and will not touch a pre-existing one.
 

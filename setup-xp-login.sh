@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.7.0"
+VERSION="1.8.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -295,6 +295,7 @@ apply_login_package_lists() {
         git
         curl
         ca-certificates
+        tar
         xz-utils
         patch
         pkg-config
@@ -321,6 +322,7 @@ apply_login_package_lists() {
         git
         curl
         ca-certificates
+        tar
         xz
         patch
         pkgconf-pkg-config
@@ -734,6 +736,10 @@ fetch_sources() {
   if [ "$DRY_RUN" -eq 0 ]; then
     mkdir -p "$BASE_DIR"
   fi
+  if ! have git; then
+    die "git is required to clone WelcomeXP and nody-greeter. Install it with:
+  $(pkg_install_command git)then re-run this script."
+  fi
   if [ ! -f "${WELCOMEXP_SRC}/index.html" ]; then
     info "Cloning WelcomeXP ${WELCOMEXP_TAG}"
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -1064,6 +1070,130 @@ ensure_node18() {
   install_node_with_nvm
 }
 
+login_tool_package() {
+  local cmd="$1"
+  case "${DISTRO}" in
+    debian)
+      case "$cmd" in
+        git) printf 'git\n' ;;
+        curl) printf 'curl\n' ;;
+        tar) printf 'tar\n' ;;
+        xz) printf 'xz-utils\n' ;;
+        python3) printf 'python3\n' ;;
+        make|gcc|g++) printf 'build-essential\n' ;;
+        pkg-config) printf 'pkg-config\n' ;;
+        patch) printf 'patch\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      case "$cmd" in
+        git) printf 'git\n' ;;
+        curl) printf 'curl\n' ;;
+        tar) printf 'tar\n' ;;
+        xz) printf 'xz\n' ;;
+        python3) printf 'python3\n' ;;
+        make) printf 'make\n' ;;
+        gcc) printf 'gcc\n' ;;
+        g++) printf 'gcc-c++\n' ;;
+        pkg-config) printf 'pkgconf-pkg-config\n' ;;
+        patch) printf 'patch\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+}
+
+login_tool_why() {
+  case "$1" in
+    git) printf 'clone WelcomeXP and nody-greeter\n' ;;
+    curl) printf 'download the official nvm install script\n' ;;
+    tar) printf 'install the WelcomeXP theme and extract the Node tarball\n' ;;
+    xz) printf 'decompress the Node tarball when nvm is used\n' ;;
+    python3) printf 'edit greeter and GDM config files\n' ;;
+    make|gcc|g++) printf 'compile nody-greeter native modules\n' ;;
+    pkg-config) printf 'locate libraries while building nody-greeter\n' ;;
+    patch) printf 'apply build patches if needed\n' ;;
+    *) printf 'needed for the selected WelcomeXP steps\n' ;;
+  esac
+}
+
+# Commands required by the steps already chosen (DO_STEP_* / DO_BUILD / DO_REVERT).
+needed_login_commands() {
+  if [ "${DO_STEP_FETCH:-0}" -eq 1 ] || [ "${DO_STEP_BUILD:-0}" -eq 1 ] || [ "${DO_STEP_ENABLE:-0}" -eq 1 ] || [ "${DO_BUILD:-0}" -eq 1 ]; then
+    printf '%s\n' git
+  fi
+  if [ "${DO_STEP_BUILD:-0}" -eq 1 ] || [ "${DO_STEP_ENABLE:-0}" -eq 1 ] || [ "${DO_BUILD:-0}" -eq 1 ]; then
+    printf '%s\n' curl tar xz python3 make gcc g++ pkg-config
+  fi
+  if [ "${DO_STEP_ENABLE:-0}" -eq 1 ] || [ "${DO_STEP_FONTS:-0}" -eq 1 ]; then
+    printf '%s\n' python3 tar
+  fi
+  if [ "${DO_REVERT:-0}" -eq 1 ] || [ "${DO_FAST_STOP:-0}" -eq 1 ]; then
+    printf '%s\n' python3
+  fi
+}
+
+# Check command -v for every tool the chosen steps need, map missing
+# commands to packages, and install them before clone/build/enable.
+preflight_login_commands() {
+  local -a cmds=() missing_cmds=() pkgs=() missing_pkgs=()
+  local cmd pkg p
+  info "Preflight: checking commands needed for the chosen steps"
+  while IFS= read -r cmd; do
+    [ -n "$cmd" ] || continue
+    cmds+=("$cmd")
+  done < <(needed_login_commands | awk 'NF && !seen[$0]++')
+  if [ "${#cmds[@]}" -eq 0 ]; then
+    info "No extra commands to preflight for the chosen steps"
+    return 0
+  fi
+  for cmd in "${cmds[@]}"; do
+    if have "$cmd"; then
+      printf '  %-16s OK\n' "$cmd"
+    else
+      pkg="$(login_tool_package "$cmd" || true)"
+      printf '  %-16s MISSING  why: %s' "$cmd" "$(login_tool_why "$cmd")"
+      if [ -n "$pkg" ]; then
+        printf '  package: %s\n' "$pkg"
+      else
+        printf '  (no package mapping)\n'
+      fi
+      missing_cmds+=("$cmd")
+      [ -n "$pkg" ] && pkgs+=("$pkg")
+    fi
+  done
+  if [ "${#missing_cmds[@]}" -eq 0 ]; then
+    return 0
+  fi
+  while IFS= read -r p; do
+    [ -n "$p" ] && missing_pkgs+=("$p")
+  done < <(printf '%s\n' "${pkgs[@]}" | awk 'NF && !seen[$0]++')
+  if [ "${#missing_pkgs[@]}" -eq 0 ]; then
+    die "Missing commands: ${missing_cmds[*]}. Install them, then re-run."
+  fi
+  echo
+  echo "Missing commands. Install them with this ${PKG_LABEL} command:"
+  echo
+  printf '  '
+  pkg_install_command "${missing_pkgs[@]}"
+  echo
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "Dry-run: would install packages for missing commands: ${missing_pkgs[*]}"
+    return 0
+  fi
+  if ! is_root; then
+    die "Missing commands: ${missing_cmds[*]}. Run the command above, then re-run this script."
+  fi
+  refuse_forced_real_install
+  info "Installing packages for missing commands: ${missing_pkgs[*]}"
+  run_pkg_install "${missing_pkgs[@]}"
+  for cmd in "${missing_cmds[@]}"; do
+    have "$cmd" || die "Installed packages but still missing command: ${cmd}"
+  done
+  info "Preflight commands are now present"
+}
+
 missing_pkgs() {
   local p
   for p in "${REQUIRED_PKGS[@]}"; do
@@ -1140,6 +1270,7 @@ nody_is_built() {
 }
 
 build_nody() {
+  preflight_login_commands
   fetch_sources
   ensure_node18
   [ -d "$NODY_SRC" ] || die "Missing ${NODY_SRC}. Clone nody-greeter first."
@@ -1636,9 +1767,13 @@ switch_dm_to_gdm() {
 
 do_install() {
   require_root install
+  # Install git/curl/tar/build tools (and the full package list when chosen)
+  # BEFORE cloning sources. An earlier order called git clone first and
+  # failed on a fresh Ubuntu with "git: command not found".
+  preflight_login_commands
+  [ "$DO_STEP_PACKAGES" -eq 1 ] && install_packages
   [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
   [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
-  [ "$DO_STEP_PACKAGES" -eq 1 ] && install_packages
   if [ "$DO_STEP_ENABLE" -eq 0 ] && [ "$DO_STEP_BUILD" -eq 0 ] && [ "$DO_STEP_PACKAGES" -eq 0 ] && [ "$DO_STEP_FETCH" -eq 0 ] && [ "$DO_STEP_FONTS" -eq 0 ] && [ "$DO_STEP_FAST_STOP" -eq 0 ]; then
     info "No install steps selected"
     return 0
@@ -1716,6 +1851,7 @@ EOF
 
 do_revert() {
   require_root --revert
+  preflight_login_commands
   resolve_gdm_paths || true
   if resolve_backup_dir; then
     info "Backup directory: ${BACKUP_DIR}"
@@ -2112,14 +2248,15 @@ fi
 if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
   info "Non-root dry run of the install plan"
   info "Work directory: ${BASE_DIR}"
-  [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
-  [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
+  preflight_login_commands
   missing="$(missing_pkgs | tr '\n' ' ')"
   if [ -n "${missing// /}" ]; then
     info "Would install packages: $missing"
   else
     info "Packages already present"
   fi
+  [ "$DO_STEP_FETCH" -eq 1 ] && fetch_sources
+  [ "$DO_STEP_FONTS" -eq 1 ] && copy_welcome_fonts
   if [ "$DO_STEP_BUILD" -eq 1 ] || [ "$DO_STEP_ENABLE" -eq 1 ]; then
     if [ ! -x "$(node_prefix)/bin/node" ] && [ "$DO_STEP_NVM" -eq 0 ]; then
       info "Would stop: Node ${NODE_VERSION} is missing and nvm install was declined"
