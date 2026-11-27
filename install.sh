@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.12.0"
+VERSION="1.13.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -30,6 +30,14 @@ export XDG_CACHE_HOME="${TARGET_HOME}/.cache"
 export XDG_CONFIG_HOME="${TARGET_HOME}/.config"
 export XDG_DATA_HOME="${TARGET_HOME}/.local/share"
 export XDG_STATE_HOME="${TARGET_HOME}/.local/state"
+# xfce4-session requires /etc/xdg (the dialog says "/etc") in XDG_CONFIG_DIRS
+# when that variable is set. Never export a value that omits it.
+if [[ -n "${XDG_CONFIG_DIRS:-}" ]]; then
+  case ":${XDG_CONFIG_DIRS}:" in
+    *:/etc/xdg:*|*:/etc/xdg/:*) ;;
+    *) export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS}:/etc/xdg" ;;
+  esac
+fi
 
 THEME_GTK="Windows XP Luna"
 ICON_BASE="Windows-XP-3.1"
@@ -448,7 +456,10 @@ fix_target_home_ownership() {
     "${HOME}/.config/plank" \
     "${HOME}/.config/autostart" \
     "${HOME}/.local/bin" \
-    "${HOME}/.local/share/applications"
+    "${HOME}/.local/share/applications" \
+    "${HOME}/.config" \
+    "${HOME}/.cache" \
+    "${HOME}/.local"
   do
     [[ -e "${p}" ]] || continue
     find "${p}" -user root -exec chown -h "${TARGET_USER}:" {} + 2>/dev/null || chown -hR "${TARGET_USER}:" "${p}" 2>/dev/null || true
@@ -720,6 +731,9 @@ apply_distro_package_lists() {
         x11-xserver-utils
         libgtk-3-bin
         xfconf
+        xfce4-session
+        dbus-x11
+        dbus-user-session
         python3
       )
       XP_LOGIN_PKGS=(
@@ -742,6 +756,10 @@ apply_distro_package_lists() {
         xz-utils
         patch
         pkg-config
+        xfconf
+        xfce4-session
+        dbus-x11
+        dbus-user-session
       )
       INSTALL_TOOLS=(apt-get sudo)
       ;;
@@ -764,6 +782,7 @@ apply_distro_package_lists() {
         xrandr
         gtk-update-icon-cache
         xfconf
+        xfce4-session
         python3
         systemd
       )
@@ -789,6 +808,8 @@ apply_distro_package_lists() {
         libX11-devel
         gtk3-devel
         xsetroot
+        xfconf
+        xfce4-session
       )
       INSTALL_TOOLS=(dnf sudo)
       ;;
@@ -2738,6 +2759,48 @@ cmd_verify() {
   else
     # Auto-fix known aliases first so a typo from an older run does not stay broken.
     fix_plugin_aliases
+  fi
+
+  ok=1; detail="xfconf xfce4-session plus a session D-Bus package"
+  missing=""
+  for want in xfconf xfce4-session; do
+    if ! pkg_installed "${want}"; then
+      ok=0
+      missing="${missing} ${want}"
+    fi
+  done
+  if [[ "${DISTRO}" == debian ]]; then
+    for want in dbus-x11 dbus-user-session; do
+      if ! pkg_installed "${want}"; then
+        ok=0
+        missing="${missing} ${want}"
+      fi
+    done
+  fi
+  [[ -z "${missing}" ]] || detail="missing:${missing}"
+  pass_fail "xfce4-session/xfconf/dbus packages" "${ok}" "${detail}"
+
+  ok=1; detail="${TARGET_USER} owns ~/.config ~/.cache ~/.local"
+  local p owner
+  for p in "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local"; do
+    [[ -e "${p}" ]] || continue
+    owner="$(stat -c %U "${p}" 2>/dev/null || true)"
+    if [[ -n "${owner}" && "${owner}" != "${TARGET_USER}" ]]; then
+      ok=0
+      detail="${p} is owned by ${owner}"
+    fi
+  done
+  pass_fail "home config/cache/local ownership" "${ok}" "${detail}"
+
+  if [[ -n "${XDG_CONFIG_DIRS:-}" ]]; then
+    case ":${XDG_CONFIG_DIRS}:" in
+      *:/etc/xdg:*|*:/etc/xdg/:*)
+        pass_fail "XDG_CONFIG_DIRS includes /etc/xdg" 1 "${XDG_CONFIG_DIRS}"
+        ;;
+      *)
+        pass_fail "XDG_CONFIG_DIRS includes /etc/xdg" 0 "${XDG_CONFIG_DIRS}"
+        ;;
+    esac
   fi
 
   # Plugin names vs .desktop basenames

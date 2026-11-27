@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.10.0"
+VERSION="1.11.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -57,6 +57,10 @@ NODY_BIN="/opt/nody-greeter/nody-greeter"
 NODY_LINK="/usr/bin/nody-greeter"
 XGREETER="/etc/lightdm/Xgreeter"
 XGREETER_MARK="Managed by xfce-xp-luna-automated-setup (setup-xp-login.sh Xgreeter)"
+XSESSION_HOOK_DEBIAN="/etc/X11/Xsession.d/40xfce-xp-luna-xdg"
+XSESSION_HOOK_FEDORA="/etc/X11/xinit/xinitrc.d/40xfce-xp-luna-xdg.sh"
+XSESSION_HOOK_MARK="Managed by xfce-xp-luna-automated-setup (setup-xp-login.sh XDG hook)"
+SYS_XFCE_SESSION_XML="/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml"
 XFCE_DESKTOP="/usr/share/xsessions/xfce.desktop"
 GNOME_DESKTOP="/usr/share/wayland-sessions/gnome.desktop"
 NODE_VERSION="18.20.8"
@@ -301,6 +305,10 @@ apply_login_package_lists() {
         xz-utils
         patch
         pkg-config
+        xfconf
+        xfce4-session
+        dbus-x11
+        dbus-user-session
       )
       ;;
     *)
@@ -332,10 +340,13 @@ apply_login_package_lists() {
         libX11-devel
         gtk3-devel
         xsetroot
+        xfconf
+        xfce4-session
       )
       ;;
   esac
   append_nody_runtime_pkgs
+  append_session_bus_pkgs
 }
 
 init_distro() {
@@ -479,6 +490,27 @@ libX11'
   done <<EOF
 ${list}
 EOF
+}
+
+# dbus-x11 provides dbus-launch for LightDM X sessions (GDM may already
+# have provided a session bus via systemd --user). Fedora names vary.
+append_session_bus_pkgs() {
+  local p already already_p line
+  if [ "${DISTRO}" = debian ]; then
+    return 0
+  fi
+  for line in "dbus-x11 dbus" dbus; do
+    # shellcheck disable=SC2086
+    p="$(pick_available_pkg $line)"
+    already=0
+    for already_p in "${REQUIRED_PKGS[@]}"; do
+      if [ "$already_p" = "$p" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" -eq 0 ] && REQUIRED_PKGS+=("$p")
+  done
 }
 
 
@@ -1611,10 +1643,32 @@ path.write_text("".join(out))
 PYTHEME
 }
 
+resolve_session_wrapper() {
+  local f
+  if [ "${DISTRO}" = debian ]; then
+    set -- /etc/lightdm/Xsession /etc/X11/Xsession
+  else
+    set -- /etc/X11/xinit/Xsession /etc/X11/Xsession /etc/lightdm/Xsession
+  fi
+  for f in "$@"; do
+    if [ -f "$f" ] && [ "$f" != "$XGREETER" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
 write_dropin() {
+  local session_wrapper=""
+  session_wrapper="$(resolve_session_wrapper || true)"
   info "Writing ${DROPIN} (overrides /usr/share/lightdm/lightdm.conf.d/60-lightdm-gtk-greeter.conf)"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: write %s with greeter-session=nody-greeter user-session=xfce autologin off\n' "$DROPIN"
+    printf 'WOULD: write %s with greeter-session=nody-greeter user-session=%s autologin off greeter-wrapper=%s' "$DROPIN" "$DEFAULT_SESSION" "$XGREETER"
+    if [ -n "$session_wrapper" ]; then
+      printf ' session-wrapper=%s' "$session_wrapper"
+    fi
+    printf '\n'
     return 0
   fi
   mkdir -p "$(dirname "$DROPIN")"
@@ -1630,6 +1684,14 @@ autologin-guest=false
 autologin-user=
 greeter-wrapper=${XGREETER}
 EOF
+  # Distro Xsession starts dbus and sets XDG dirs. Never point session-wrapper
+  # at Xgreeter (that wrapper is greeter-only: software GL and --no-sandbox).
+  if [ -n "$session_wrapper" ]; then
+    printf 'session-wrapper=%s\n' "$session_wrapper" >> "$DROPIN"
+    info "Set session-wrapper=${session_wrapper}"
+  else
+    warn "No distro session-wrapper found; leaving LightDM's default (do not use ${XGREETER} for the user session)"
+  fi
   chmod 644 "$DROPIN"
 }
 
@@ -1644,18 +1706,22 @@ xgreeter_body() {
 # adds --no-sandbox to this wrapper on Fedora, so Ubuntu also hits the
 # unprivileged user-namespace sandbox restriction. This wrapper always
 # uses software rendering and disables the Chromium sandbox.
+# This wrapper is only for greeter-wrapper. Do not use it as
+# session-wrapper: the software-GL env and --no-sandbox flags
+# must not reach the user XFCE session.
 if command -v xsetroot >/dev/null 2>&1; then
   xsetroot -cursor_name left_ptr || true
 fi
 if command -v xset >/dev/null 2>&1; then
   xset s off -dpms || true
 fi
-export LIBGL_ALWAYS_SOFTWARE=1
-export GALLIUM_DRIVER=llvmpipe
-export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
-export ELECTRON_OZONE_PLATFORM_HINT=x11
-export GDK_BACKEND=x11
-exec "\$@" --no-sandbox --disable-gpu --disable-gpu-sandbox --disable-gpu-compositing
+exec env \
+  LIBGL_ALWAYS_SOFTWARE=1 \
+  GALLIUM_DRIVER=llvmpipe \
+  MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
+  ELECTRON_OZONE_PLATFORM_HINT=x11 \
+  GDK_BACKEND=x11 \
+  "\$@" --no-sandbox --disable-gpu --disable-gpu-sandbox --disable-gpu-compositing
 EOF
 }
 
@@ -1678,6 +1744,104 @@ write_xgreeter() {
   xgreeter_body > "$XGREETER"
   chmod 755 "$XGREETER"
 }
+
+session_xdg_hook_body() {
+  cat <<EOF
+# ${XSESSION_HOOK_MARK}.
+# Revert with: sudo ${SCRIPT_PATH} --revert
+#
+# xfce4-session looks up FailsafeSessionName via xfconf. That needs a
+# session D-Bus and XDG_CONFIG_DIRS that includes /etc/xdg. Also drop
+# greeter-only Electron/QXL variables if they leaked from Xgreeter.
+if [ -z "\${XDG_CONFIG_DIRS:-}" ]; then
+  XDG_CONFIG_DIRS=/etc/xdg
+else
+  case ":\${XDG_CONFIG_DIRS}:" in
+    *:/etc/xdg:*|*:/etc/xdg/:*) ;;
+    *) XDG_CONFIG_DIRS="\${XDG_CONFIG_DIRS}:/etc/xdg" ;;
+  esac
+fi
+export XDG_CONFIG_DIRS
+unset LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE ELECTRON_OZONE_PLATFORM_HINT || true
+EOF
+}
+
+session_xdg_hook_path() {
+  if [ "${DISTRO}" = debian ]; then
+    printf '%s\n' "$XSESSION_HOOK_DEBIAN"
+  else
+    printf '%s\n' "$XSESSION_HOOK_FEDORA"
+  fi
+}
+
+write_session_xdg_hook() {
+  local dest dir
+  dest="$(session_xdg_hook_path)"
+  dir="$(dirname "$dest")"
+  if [ ! -d "$dir" ]; then
+    warn "No ${dir}; skipping XDG session hook (xfce4-session still needs XDG_CONFIG_DIRS to include /etc/xdg)"
+    return 0
+  fi
+  info "Writing ${dest} (ensure XDG_CONFIG_DIRS includes /etc/xdg; drop greeter-only env)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: write %s\n' "$dest"
+    return 0
+  fi
+  session_xdg_hook_body > "$dest"
+  if [ "${DISTRO}" != debian ]; then
+    chmod 755 "$dest"
+  else
+    chmod 644 "$dest"
+  fi
+}
+
+remove_session_xdg_hook() {
+  local f
+  for f in "$XSESSION_HOOK_DEBIAN" "$XSESSION_HOOK_FEDORA"; do
+    [ -e "$f" ] || continue
+    if grep -qF "$XSESSION_HOOK_MARK" "$f" 2>/dev/null; then
+      info "Removing ${f}"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'WOULD: rm -f %s\n' "$f"
+      else
+        rm -f "$f"
+      fi
+    else
+      warn "${f} exists but was not written by this script; leaving it in place"
+    fi
+  done
+}
+
+# xfce4-session/xfconfd fail if ~/.config, ~/.cache, or ~/.local were left
+# root-owned by an earlier sudo run.
+fix_session_home_ownership() {
+  local home
+  home="$(user_home)"
+  if ! is_root || [ "$TARGET_USER" = root ]; then
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: chown -R %s:%s %s/.config %s/.cache %s/.local\n' "$TARGET_USER" "$(target_group)" "$home" "$home" "$home"
+    return 0
+  fi
+  info "Ensuring ${TARGET_USER} owns ${home}/.config, .cache, and .local"
+  mkdir -p "${home}/.config" "${home}/.cache" "${home}/.local"
+  chown -hR "$TARGET_USER:$(target_group)" "${home}/.config" "${home}/.cache" "${home}/.local"
+}
+
+home_dirs_owned_by_target() {
+  local home p owner
+  home="$(user_home)"
+  for p in "${home}/.config" "${home}/.cache" "${home}/.local"; do
+    [ -e "$p" ] || continue
+    owner="$(stat -c %U "$p" 2>/dev/null || true)"
+    if [ -n "$owner" ] && [ "$owner" != "$TARGET_USER" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 
 session_scope_dropin_body() {
   cat <<EOF
@@ -2015,6 +2179,8 @@ EOF
     set_web_greeter_theme
     write_xgreeter
     write_dropin
+    write_session_xdg_hook
+    fix_session_home_ownership
     ensure_allow_greeter "$XFCE_DESKTOP"
     ensure_allow_greeter "$GNOME_DESKTOP"
     set_user_session "$DEFAULT_SESSION"
@@ -2080,6 +2246,7 @@ do_revert() {
     info "Removing ${DROPIN}"
     run rm -f "$DROPIN"
   fi
+  remove_session_xdg_hook
   remove_session_scope_dropin
   if [ -f "$STATE_FILE" ]; then
     # shellcheck disable=SC1090
@@ -2149,7 +2316,7 @@ do_verify() {
   else
     fail "Node ${NODE_VERSION} missing for ${TARGET_USER} (install or --build will offer to install nvm v${NVM_VERSION} and Node ${NODE_VERSION})"
   fi
-  local missing
+  local missing sw hook
   missing="$(missing_pkgs | tr '\n' ' ')"
   if [ -z "${missing// /}" ]; then
     pass "Build/runtime packages installed"
@@ -2211,6 +2378,45 @@ do_verify() {
     fail "${XGREETER} not present (until install)"
   else
     fail "${XGREETER} is missing software-GL / --no-sandbox / --disable-gpu (re-run sudo ${SCRIPT_PATH} install)"
+  fi
+  if [ -f "$DROPIN" ]; then
+    if grep -Eq '^session-wrapper=' "$DROPIN"; then
+      sw="$(awk -F= '/^session-wrapper=/{print $2; exit}' "$DROPIN")"
+      if [ "$sw" = "$XGREETER" ]; then
+        fail "${DROPIN} session-wrapper points at the greeter wrapper ${XGREETER}"
+      elif [ -n "$sw" ] && [ -f "$sw" ]; then
+        pass "${DROPIN} session-wrapper is ${sw}"
+      else
+        fail "${DROPIN} session-wrapper is '${sw:-empty}' (expected the distro Xsession)"
+      fi
+    else
+      warn "${DROPIN} does not set session-wrapper (LightDM default must be the distro Xsession, not ${XGREETER})"
+    fi
+    if grep -q "^greeter-wrapper=${XGREETER}" "$DROPIN"; then
+      pass "${DROPIN} greeter-wrapper is ${XGREETER} only"
+    else
+      fail "${DROPIN} greeter-wrapper is not ${XGREETER}"
+    fi
+  fi
+  hook="$(session_xdg_hook_path)"
+  if [ -f "$hook" ] && grep -qF "$XSESSION_HOOK_MARK" "$hook" && grep -q '/etc/xdg' "$hook"; then
+    pass "${hook} keeps XDG_CONFIG_DIRS including /etc/xdg"
+  elif [ -f "$hook" ]; then
+    fail "${hook} exists but does not ensure /etc/xdg in XDG_CONFIG_DIRS"
+  else
+    fail "${hook} not present (until install; needed so xfce4-session can read FailsafeSessionName)"
+  fi
+  if [ -f "$SYS_XFCE_SESSION_XML" ] && grep -q 'FailsafeSessionName' "$SYS_XFCE_SESSION_XML"; then
+    pass "System xfce4-session.xml provides FailsafeSessionName"
+  elif [ -f "$SYS_XFCE_SESSION_XML" ]; then
+    fail "${SYS_XFCE_SESSION_XML} has no FailsafeSessionName"
+  else
+    fail "Missing ${SYS_XFCE_SESSION_XML} (install xfce4-session)"
+  fi
+  if home_dirs_owned_by_target; then
+    pass "${TARGET_USER} owns ~/.config, ~/.cache, and ~/.local"
+  else
+    fail "A root-owned ~/.config, ~/.cache, or ~/.local will stop xfconfd / xfce4-session (re-run this script as root to chown them)"
   fi
   if [ -f "${THEME_DEST}/index.html" ]; then
     case "$THEME_DEST" in
@@ -2504,8 +2710,10 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
   fi
   if [ "$DO_STEP_ENABLE" -eq 1 ]; then
     info "Would copy ${WELCOMEXP_SRC} -> ${THEME_DEST}"
-    info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off"
-    info "Would write ${XGREETER} with LIBGL_ALWAYS_SOFTWARE=1 and --no-sandbox --disable-gpu"
+    info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off, and a distro session-wrapper"
+    info "Would write ${XGREETER} with greeter-only software GL / --no-sandbox / --disable-gpu (not used as session-wrapper)"
+    info "Would write an Xsession hook so XDG_CONFIG_DIRS includes /etc/xdg and greeter-only env is unset"
+    info "Would chown ${TARGET_USER}'s ~/.config ~/.cache ~/.local"
     info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
     info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
     info "Would set AccountsService session for ${TARGET_USER} to xfce"
