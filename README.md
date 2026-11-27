@@ -68,7 +68,7 @@ The distro is read from `/etc/os-release`. For tests only, you can set `XP_FORCE
 | --- | --- |
 | `--install` | Desktop install. Prompts before each step unless `--yes`. |
 | `--skip-packages` | Do not run `dnf` or `apt`. Use this when the required packages are already installed. Still writes an empty package manifest if none exists. |
-| `--verify` | Run the install verification table only (no prompts). Auto-fixes known wrong panel plugin-name aliases, and respawns the panel with `setsid -f xfce4-panel` if it is not running. |
+| `--verify` | Run the install verification table only (no prompts). Runs as the target user even if you started the script with sudo. Auto-fixes known wrong panel plugin-name aliases when a live XFCE session exists. Respawns the panel with `setsid -f xfce4-panel` only as that user, never as root. Session-only checks are skipped if you are not inside XFCE. |
 | `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. |
 | `--uninstall` | Same as `--remove`. |
 | `--dry-run` | Show the prompts and the plan for install (the default), `--remove`, `--xp-login`, or `--xp-login-revert`, and change nothing. |
@@ -156,12 +156,14 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If that Node version (and 
 
 ## Verification table
 
-`./install.sh --verify` (and the end of install) prints a PASS/FAIL line for each of these and exits non-zero if anything failed:
+`./install.sh --verify` (and the end of install) always runs as the target user (`SUDO_USER` when the script was started with sudo), with that user's `HOME`, `DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, and `XDG_RUNTIME_DIR` (from their live session, for example `/run/user/UID/bus`). Theme and icon files are also installed into that user's home, never `/root`. The verifier never respawns `xfce4-panel` as root. If that user has no live XFCE session (`xfce4-session`, or `xfce4-panel` plus `xfconfd`), session-only checks are printed as `SKIP (run ./install.sh --verify as your user inside XFCE)` instead of FAIL. A missing xrandr primary output in a VM is a WARN, not a FAIL.
+
+The table prints a PASS/FAIL (or SKIP/WARN) line for each of these and exits non-zero if anything failed:
 
 - Panel plugin names match a file in `/usr/share/xfce4/panel/plugins/*.desktop` (known aliases such as `pulseaudio-plugin` → `pulseaudio` and `xfce4powermanager` → `power-manager-plugin` are auto-fixed)
 - Required plugins are present (whiskermenu, clock, systray, pulseaudio, power-manager-plugin, notification-plugin)
-- `xfce4-panel` is running (respawned with `setsid` if it is not)
-- External plugin wrappers are loaded
+- `xfce4-panel` is running (respawned with `setsid` only when this is already running as that user inside a live XFCE session)
+- External plugin wrappers are loaded (`wrapper-2.0` is resolved on Fedora under `/usr/lib64/xfce4/panel` and on Ubuntu/Debian under `/usr/lib/<triplet>/xfce4/panel`, for example `/usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper-2.0`). `notification-plugin` comes from `xfce4-notifyd`
 - No “could not be loaded” panel errors in the journal since install start
 - PulseAudio server is reachable
 - Plank is running
@@ -169,8 +171,8 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If that Node version (and 
 - Icon cache is present/valid
 - Thunar launcher uses the XP folder icon
 - No `coredumpctl` entries for `xfce4-panel`, `xfwm4`, `plank`, or `xfdesktop` since install start
-- The panel is set to `output-name=Primary` and a primary xrandr output exists
-- The top panel is on the primary monitor
+- The panel is set to `output-name=Primary` and a primary xrandr output exists (WARN in a VM if no output is marked primary)
+- The top panel is on the primary monitor (WARN in a VM if there is no primary output)
 - **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora (or Ubuntu/Debian) entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
 - If the WelcomeXP login screen is installed, `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` exists, is marked as managed by this project, and sets `TimeoutStopSec=5s`
 

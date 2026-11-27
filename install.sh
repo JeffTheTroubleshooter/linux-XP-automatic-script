@@ -5,9 +5,32 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.7.0"
+VERSION="1.8.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
+
+# Always operate on the invoking user's home, even when this script is run
+# with sudo. Otherwise themes, icons, and verification look under /root.
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != root ]]; then
+  TARGET_USER="${SUDO_USER}"
+elif [[ "$(id -u)" -eq 0 ]]; then
+  TARGET_USER="root"
+else
+  TARGET_USER="${USER:-$(id -un)}"
+fi
+TARGET_HOME="$(getent passwd "${TARGET_USER}" | cut -d: -f6)"
+if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
+  printf 'ERROR: Cannot resolve home directory for %s\n' "${TARGET_USER}" >&2
+  exit 1
+fi
+export HOME="${TARGET_HOME}"
+export USER="${TARGET_USER}"
+export LOGNAME="${TARGET_USER}"
+export XDG_CACHE_HOME="${TARGET_HOME}/.cache"
+export XDG_CONFIG_HOME="${TARGET_HOME}/.config"
+export XDG_DATA_HOME="${TARGET_HOME}/.local/share"
+export XDG_STATE_HOME="${TARGET_HOME}/.local/state"
+
 THEME_GTK="Windows XP Luna"
 ICON_BASE="Windows-XP-3.1"
 ICON_OVERRIDE="Windows-XP-Jeff"
@@ -111,7 +134,9 @@ Usage:
   ${SCRIPT_NAME} --skip-packages
                                 Install without the package manager (packages
                                 already present)
-  ${SCRIPT_NAME} --verify       Run install checks only
+  ${SCRIPT_NAME} --verify       Run install checks only (as the target user,
+                                even under sudo; skips session checks if you
+                                are not inside XFCE)
   ${SCRIPT_NAME} --remove       Revert everything this script added
   ${SCRIPT_NAME} --uninstall    Same as --remove
   ${SCRIPT_NAME} --remove --dry-run
@@ -147,7 +172,10 @@ plan, and changes nothing.
 
 Does not touch GNOME settings. Verification also runs at the end of install
 and after a successful remove. --xp-login is optional; --install will ask
-about it. --verify does not prompt.
+about it. --verify does not prompt. Theme and icon files go into the
+invoking user's home even if the script is run with sudo. Post-install
+verify is re-run as that user with their session environment and never
+respawns the panel as root.
 
 Supports Fedora (dnf) and Ubuntu/Debian (apt). The distro is read from
 /etc/os-release. Override with XP_FORCE_DISTRO=ubuntu or
@@ -294,16 +322,198 @@ valid_plugin_name() {
 }
 
 xfce_session_live() {
-  [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]] || pgrep -u "${USER}" -x xfce4-session >/dev/null 2>&1
+  pgrep -u "${TARGET_USER}" -x xfce4-session >/dev/null 2>&1 \
+    || { [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]] && [[ "$(id -un)" == "${TARGET_USER}" ]]; }
+}
+
+target_has_xfce_session() {
+  # A stray xfce4-panel process is not enough; xfconfd or xfce4-session
+  # must also be running so session checks can talk to the live desktop.
+  pgrep -u "${TARGET_USER}" -x xfce4-session >/dev/null 2>&1 && return 0
+  pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1 \
+    && pgrep -u "${TARGET_USER}" -x xfconfd >/dev/null 2>&1
 }
 
 xfconf_ok() {
-  have xfconf-query && ( pgrep -u "${USER}" -x xfconfd >/dev/null 2>&1 )
+  have xfconf-query && pgrep -u "${TARGET_USER}" -x xfconfd >/dev/null 2>&1
+}
+
+import_target_session_env() {
+  local uid runtime pid proc key val
+  uid="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
+  [[ -n "${uid}" ]] || return 0
+  runtime="/run/user/${uid}"
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    if [[ -d "${runtime}" ]]; then
+      export XDG_RUNTIME_DIR="${runtime}"
+    fi
+    if [[ -S "${runtime}/bus" ]]; then
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime}/bus"
+    fi
+  elif [[ -z "${XDG_RUNTIME_DIR:-}" && -d "${runtime}" ]]; then
+    export XDG_RUNTIME_DIR="${runtime}"
+  fi
+  if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${runtime}/bus" ]]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime}/bus"
+  fi
+
+  pid=""
+  for proc in xfce4-session xfwm4 xfce4-panel xfce4-notifyd dbus-daemon; do
+    pid="$(pgrep -u "${TARGET_USER}" -x "${proc}" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${pid}" ]]; then
+      break
+    fi
+  done
+  if [[ -n "${pid}" && -r "/proc/${pid}/environ" ]]; then
+    while IFS= read -r -d '' entry; do
+      key="${entry%%=*}"
+      val="${entry#*=}"
+      case "${key}" in
+        DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|WAYLAND_DISPLAY)
+          if [[ -n "${val}" ]]; then
+            # Always prefer the target user's live session when running as root.
+            if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+              export "${key}=${val}"
+            elif [[ -z "${!key:-}" ]]; then
+              export "${key}=${val}"
+            fi
+          fi
+          ;;
+      esac
+    done < "/proc/${pid}/environ"
+  fi
+  if [[ -z "${DISPLAY:-}" && -S /tmp/.X11-unix/X0 ]]; then
+    export DISPLAY=":0"
+  fi
+  if [[ -z "${XAUTHORITY:-}" ]]; then
+    if [[ -f "${TARGET_HOME}/.Xauthority" ]]; then
+      export XAUTHORITY="${TARGET_HOME}/.Xauthority"
+    elif [[ -f "${runtime}/gdm/Xauthority" ]]; then
+      export XAUTHORITY="${runtime}/gdm/Xauthority"
+    fi
+  fi
+}
+
+run_as_target() {
+  local uid runtime
+  if [[ "$(id -u)" -ne 0 || "${TARGET_USER}" == root ]]; then
+    "$@"
+    return
+  fi
+  uid="$(id -u "${TARGET_USER}")"
+  runtime="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
+  if have runuser; then
+    runuser -u "${TARGET_USER}" -- env \
+      HOME="${TARGET_HOME}" USER="${TARGET_USER}" LOGNAME="${TARGET_USER}" \
+      DISPLAY="${DISPLAY:-}" XAUTHORITY="${XAUTHORITY:-}" \
+      DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+      XDG_RUNTIME_DIR="${runtime}" \
+      WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+      XDG_CACHE_HOME="${TARGET_HOME}/.cache" \
+      XDG_CONFIG_HOME="${TARGET_HOME}/.config" \
+      XDG_DATA_HOME="${TARGET_HOME}/.local/share" \
+      XDG_STATE_HOME="${TARGET_HOME}/.local/state" \
+      "$@"
+  elif have sudo; then
+    sudo -u "${TARGET_USER}" -H env \
+      DISPLAY="${DISPLAY:-}" XAUTHORITY="${XAUTHORITY:-}" \
+      DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+      XDG_RUNTIME_DIR="${runtime}" \
+      WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+      "$@"
+  else
+    die "Cannot run commands as ${TARGET_USER} (need runuser or sudo)"
+  fi
+}
+
+fix_target_home_ownership() {
+  [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]] || return 0
+  local p
+  for p in \
+    "${HOME}/.themes/${THEME_GTK}" \
+    "${HOME}/.local/share/themes/${THEME_GTK}" \
+    "${HOME}/.icons/${ICON_BASE}" \
+    "${HOME}/.local/share/icons/${ICON_BASE}" \
+    "${OVERRIDE_THEME}" \
+    "${THUNAR_DESKTOP_USER}" \
+    "${PLANK_AUTOSTART}" \
+    "${CACHE_DIR}" \
+    "${BACKUP_ROOT}" \
+    "${LAYOUT_BIN}" \
+    "${LAYOUT_DESKTOP}" \
+    "${LAYOUT_PROFILE}" \
+    "${HOME}/.config/plank" \
+    "${HOME}/.config/autostart" \
+    "${HOME}/.local/bin" \
+    "${HOME}/.local/share/applications"
+  do
+    [[ -e "${p}" ]] || continue
+    find "${p}" -user root -exec chown -h "${TARGET_USER}:" {} + 2>/dev/null || chown -hR "${TARGET_USER}:" "${p}" 2>/dev/null || true
+  done
+}
+
+is_virtual_machine() {
+  if have systemd-detect-virt && systemd-detect-virt -q >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -r /sys/class/dmi/id/product_name ]]; then
+    case "$(tr '[:upper:]' '[:lower:]' < /sys/class/dmi/id/product_name)" in
+      *kvm*|*qemu*|*virtualbox*|*vmware*|*virtual*|*bochs*|*xen*) return 0 ;;
+    esac
+  fi
+  grep -qiE 'hypervisor|^flags\\b.*\\bhypervisor\\b' /proc/cpuinfo 2>/dev/null
+}
+
+find_panel_wrapper() {
+  local f
+  for f in \
+    /usr/lib64/xfce4/panel/wrapper-2.0 \
+    /usr/lib/xfce4/panel/wrapper-2.0 \
+    /usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper-2.0 \
+    /usr/lib/aarch64-linux-gnu/xfce4/panel/wrapper-2.0 \
+    /usr/lib/i386-linux-gnu/xfce4/panel/wrapper-2.0 \
+    /usr/lib/arm-linux-gnueabihf/xfce4/panel/wrapper-2.0 \
+    /usr/lib/*/xfce4/panel/wrapper-2.0
+  do
+    if [[ -x "${f}" ]]; then
+      printf '%s\n' "${f}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_plugin_module() {
+  local name="$1" lib f
+  lib="lib${name}.so"
+  for f in \
+    "/usr/lib64/xfce4/panel/plugins/${lib}" \
+    "/usr/lib/xfce4/panel/plugins/${lib}" \
+    "/usr/lib/x86_64-linux-gnu/xfce4/panel/plugins/${lib}" \
+    "/usr/lib/aarch64-linux-gnu/xfce4/panel/plugins/${lib}" \
+    "/usr/lib/i386-linux-gnu/xfce4/panel/plugins/${lib}" \
+    "/usr/lib/arm-linux-gnueabihf/xfce4/panel/plugins/${lib}" \
+    /usr/lib/*/xfce4/panel/plugins/"${lib}"
+  do
+    if [[ -f "${f}" ]]; then
+      printf '%s\n' "${f}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 ensure_panel_running() {
-  if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+  if pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
     return 0
+  fi
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    warn "xfce4-panel is not running for ${TARGET_USER}; not respawning it as root"
+    return 1
+  fi
+  if ! target_has_xfce_session; then
+    warn "xfce4-panel is not running and there is no live XFCE session for ${TARGET_USER}; not respawning it"
+    return 1
   fi
   warn "xfce4-panel is not running; respawning with setsid"
   # xfce4-panel -r does nothing if the panel is already gone.
@@ -311,7 +521,7 @@ ensure_panel_running() {
   local i
   for i in 1 2 3 4 5 6 7 8; do
     sleep 0.5
-    if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+    if pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
       return 0
     fi
   done
@@ -319,7 +529,19 @@ ensure_panel_running() {
 }
 
 restart_panel_safely() {
-  if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    import_target_session_env
+    if pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
+      run_as_target xfce4-panel -r >/dev/null 2>&1 || true
+      sleep 2
+    fi
+    if pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
+      return 0
+    fi
+    warn "xfce4-panel is not running for ${TARGET_USER}; not respawning it as root"
+    return 1
+  fi
+  if pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
     xfce4-panel -r >/dev/null 2>&1 || true
     sleep 2
   fi
@@ -327,15 +549,29 @@ restart_panel_safely() {
 }
 
 restart_plank() {
-  if pgrep -u "${USER}" -x plank >/dev/null 2>&1; then
-    pkill -u "${USER}" -x plank || true
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    import_target_session_env
+    if pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1; then
+      pkill -u "${TARGET_USER}" -x plank || true
+      sleep 1
+    fi
+    run_as_target setsid -f plank >/dev/null 2>&1 || true
+    local i
+    for i in 1 2 3 4 5 6; do
+      sleep 0.4
+      pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1 && return 0
+    done
+    return 1
+  fi
+  if pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1; then
+    pkill -u "${TARGET_USER}" -x plank || true
     sleep 1
   fi
   setsid -f plank >/dev/null 2>&1 || true
   local i
   for i in 1 2 3 4 5 6; do
     sleep 0.4
-    pgrep -u "${USER}" -x plank >/dev/null 2>&1 && return 0
+    pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1 && return 0
   done
   return 1
 }
@@ -973,6 +1209,7 @@ install_packages() {
 }
 
 init_distro
+import_target_session_env
 
 # --------------- themes / icons ---------------
 
@@ -1693,8 +1930,13 @@ verify_primary_and_panel() {
   fi
   primary_line="$(xrandr --current 2>/dev/null | awk '/ connected/ && / primary / {print; exit}')"
   if [[ -z "${primary_line}" ]]; then
-    pass_fail "panel output Primary / xrandr primary" 0 "no xrandr output is primary"
-    pass_fail "panel on primary monitor" 0 "no primary xrandr output"
+    if is_virtual_machine; then
+      pass_warn "panel output Primary / xrandr primary" "no xrandr output is primary (typical in a VM)"
+      pass_warn "panel on primary monitor" "no primary xrandr output (typical in a VM)"
+    else
+      pass_fail "panel output Primary / xrandr primary" 0 "no xrandr output is primary"
+      pass_fail "panel on primary monitor" 0 "no primary xrandr output"
+    fi
     return
   fi
   primary_name="$(awk '{print $1}' <<<"${primary_line}")"
@@ -2432,81 +2674,145 @@ pass_fail() {
   fi
 }
 
+pass_skip() {
+  local name="$1" detail="$2"
+  printf '  %-40s SKIP  %s\n' "${name}" "${detail}"
+}
+
 plugin_wrapper_loaded() {
   local name="$1"
-  pgrep -u "${USER}" -af 'wrapper-2.0' 2>/dev/null | grep -q -F "${name}"
+  pgrep -u "${TARGET_USER}" -af 'wrapper-2.0' 2>/dev/null | grep -q -F "${name}"
+}
+
+plugin_wrapper_detail() {
+  local name="$1" wrapper module pkg
+  wrapper="$(find_panel_wrapper || true)"
+  module="$(find_plugin_module "${name}" || true)"
+  if [[ "${name}" == notification-plugin ]]; then
+    pkg="xfce4-notifyd"
+  else
+    pkg="the package that provides ${name}"
+  fi
+  if plugin_wrapper_loaded "${name}"; then
+    printf 'loaded %s' "${name}"
+    [[ -n "${wrapper}" ]] && printf ' (%s)' "${wrapper}"
+    printf '\n'
+    return 0
+  fi
+  if [[ -z "${wrapper}" ]]; then
+    printf 'wrapper-2.0 missing (looked in /usr/lib64/xfce4/panel and /usr/lib/*/xfce4/panel); install %s\n' "${pkg}"
+    return 1
+  fi
+  if [[ -z "${module}" ]]; then
+    printf 'wrapper %s present, but %s module missing; install %s\n' "${wrapper}" "${name}" "${pkg}"
+    return 1
+  fi
+  printf 'wrapper not running for %s (binary %s, module %s)\n' "${name}" "${wrapper}" "${module}"
+  return 1
 }
 
 cmd_verify() {
+  import_target_session_env
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    log "Running verification as ${TARGET_USER} with that user's DISPLAY, XAUTHORITY, DBUS_SESSION_BUS_ADDRESS, and XDG_RUNTIME_DIR"
+    run_as_target bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --verify
+    return $?
+  fi
+
   FAILS=0
   load_install_start
   printf '%s\n' '' 'Verification' '------------'
-
-  # Auto-fix known aliases first so a typo from an older run does not stay broken.
-  fix_plugin_aliases
+  log "Checking as ${TARGET_USER} (HOME=${HOME})"
 
   local ok detail raw want ids id missing wrappers_ok journal_hits
+  local skip_msg="run ./install.sh --verify as your user inside XFCE"
+  local skip_session=0
+  if ! target_has_xfce_session; then
+    skip_session=1
+    log "No live XFCE session for ${TARGET_USER}; session-only checks will be skipped"
+  else
+    # Auto-fix known aliases first so a typo from an older run does not stay broken.
+    fix_plugin_aliases
+  fi
 
   # Plugin names vs .desktop basenames
-  ok=1; detail="all configured plugins have a matching .desktop"; missing=""
-  if xfconf_ok; then
-    ids="$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | awk '/^[0-9]+$/{print}')"
-    for id in ${ids}; do
-      raw="$(xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
-      if [[ ! -f "/usr/share/xfce4/panel/plugins/${raw}.desktop" ]]; then
-        ok=0
-        missing="${missing} plugin-${id}=${raw}"
-      fi
-    done
-    [[ -z "${missing}" ]] || detail="invalid:${missing}"
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "panel plugin names" "${skip_msg}"
   else
-    ok=0; detail="xfconfd not available"
+    ok=1; detail="all configured plugins have a matching .desktop"; missing=""
+    if xfconf_ok; then
+      ids="$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | awk '/^[0-9]+$/{print}')"
+      for id in ${ids}; do
+        raw="$(xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
+        if [[ ! -f "/usr/share/xfce4/panel/plugins/${raw}.desktop" ]]; then
+          ok=0
+          missing="${missing} plugin-${id}=${raw}"
+        fi
+      done
+      [[ -z "${missing}" ]] || detail="invalid:${missing}"
+    else
+      ok=0; detail="xfconfd not available"
+    fi
+    pass_fail "panel plugin names" "${ok}" "${detail}"
   fi
-  pass_fail "panel plugin names" "${ok}" "${detail}"
 
   # Required layout plugins present
-  ok=1; detail="whiskermenu clock systray pulseaudio power-manager-plugin notification-plugin"
-  if xfconf_ok; then
-    local have_names=""
-    ids="$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | awk '/^[0-9]+$/{print}')"
-    for id in ${ids}; do
-      have_names="${have_names} $(xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
-    done
-    for want in whiskermenu clock systray pulseaudio power-manager-plugin notification-plugin; do
-      if ! grep -qw "${want}" <<<"${have_names}"; then
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "required panel plugins" "${skip_msg}"
+  else
+    ok=1; detail="whiskermenu clock systray pulseaudio power-manager-plugin notification-plugin"
+    if xfconf_ok; then
+      local have_names=""
+      ids="$(xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids 2>/dev/null | awk '/^[0-9]+$/{print}')"
+      for id in ${ids}; do
+        have_names="${have_names} $(xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
+      done
+      for want in whiskermenu clock systray pulseaudio power-manager-plugin notification-plugin; do
+        if ! grep -qw "${want}" <<<"${have_names}"; then
+          ok=0
+          detail="missing ${want}"
+        fi
+      done
+    else
+      ok=0; detail="xfconfd not available"
+    fi
+    pass_fail "required panel plugins" "${ok}" "${detail}"
+  fi
+
+  # Panel process. Never respawn it as root (handled in ensure_panel_running
+  # and by re-running this function as the target user above).
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "xfce4-panel running" "${skip_msg}"
+  elif pgrep -u "${TARGET_USER}" -x xfce4-panel >/dev/null 2>&1; then
+    pass_fail "xfce4-panel running" 1 "pid $(pgrep -u "${TARGET_USER}" -x xfce4-panel | tr '\n' ' ')"
+  else
+    if ensure_panel_running; then
+      pass_fail "xfce4-panel running" 1 "respawned, pid $(pgrep -u "${TARGET_USER}" -x xfce4-panel | tr '\n' ' ')"
+    else
+      pass_fail "xfce4-panel running" 0 "not running"
+    fi
+  fi
+
+  # External plugin wrappers (distro-correct wrapper-2.0 paths)
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "external plugin wrappers" "${skip_msg}"
+  else
+    ok=1; detail="wrappers loaded"; wrappers_ok=""
+    for want in whiskermenu pulseaudio power-manager-plugin notification-plugin; do
+      if wdetail="$(plugin_wrapper_detail "${want}")"; then
+        wrappers_ok="${wrappers_ok} ${want}"
+      else
         ok=0
-        detail="missing ${want}"
+        detail="${wdetail}"
       fi
     done
-  else
-    ok=0; detail="xfconfd not available"
-  fi
-  pass_fail "required panel plugins" "${ok}" "${detail}"
-
-  # Panel process (respawn if needed)
-  if pgrep -u "${USER}" -x xfce4-panel >/dev/null 2>&1; then
-    pass_fail "xfce4-panel running" 1 "pid $(pgrep -u "${USER}" -x xfce4-panel | tr '\n' ' ')"
-  else
-    warn "xfce4-panel not running; respawning with setsid -f xfce4-panel"
-    if ensure_panel_running; then
-      pass_fail "xfce4-panel running" 1 "respawned, pid $(pgrep -u "${USER}" -x xfce4-panel | tr '\n' ' ')"
-    else
-      pass_fail "xfce4-panel running" 0 "not running and respawn failed"
+    if [[ "${ok}" -eq 1 ]]; then
+      detail="loaded:${wrappers_ok}"
+      wrapper="$(find_panel_wrapper || true)"
+      [[ -n "${wrapper}" ]] && detail="${detail} [${wrapper}]"
     fi
+    pass_fail "external plugin wrappers" "${ok}" "${detail}"
   fi
-
-  # External plugin wrappers
-  ok=1; detail="wrappers loaded"; wrappers_ok=""
-  for want in whiskermenu pulseaudio power-manager-plugin notification-plugin; do
-    if plugin_wrapper_loaded "${want}"; then
-      wrappers_ok="${wrappers_ok} ${want}"
-    else
-      ok=0
-      detail="wrapper missing for ${want}"
-    fi
-  done
-  [[ "${ok}" -eq 1 ]] && detail="loaded:${wrappers_ok}"
-  pass_fail "external plugin wrappers" "${ok}" "${detail}"
 
   # Journal errors since install start
   journal_hits="$(journalctl --user --since "${INSTALL_START}" --no-pager 2>/dev/null \
@@ -2523,7 +2829,9 @@ cmd_verify() {
   fi
 
   # PulseAudio
-  if have pactl && pactl info >/dev/null 2>&1; then
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "pulseaudio reachable" "${skip_msg}"
+  elif have pactl && pactl info >/dev/null 2>&1; then
     pass_fail "pulseaudio reachable" 1 "$(pactl info 2>/dev/null | awk -F': ' '/^Server String/{print $2}')"
   elif have pulseaudio && pulseaudio --check >/dev/null 2>&1; then
     pass_fail "pulseaudio reachable" 1 "pulseaudio --check ok"
@@ -2532,8 +2840,10 @@ cmd_verify() {
   fi
 
   # Plank
-  if pgrep -u "${USER}" -x plank >/dev/null 2>&1; then
-    pass_fail "plank running" 1 "pid $(pgrep -u "${USER}" -x plank | tr '\n' ' ')"
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "plank running" "${skip_msg}"
+  elif pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1; then
+    pass_fail "plank running" 1 "pid $(pgrep -u "${TARGET_USER}" -x plank | tr '\n' ' ')"
   else
     pass_fail "plank running" 0 "not running"
   fi
@@ -2555,19 +2865,23 @@ cmd_verify() {
     pass_fail "folder icon override" 0 "missing ${OVERRIDE_THEME}"
   fi
 
-  ok=1; detail=""
-  if xfconf_ok; then
-    raw="$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)"
-    [[ "${raw}" == "${THEME_GTK}" ]] || { ok=0; detail="GTK='${raw}'"; }
-    raw="$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null || true)"
-    [[ "${raw}" == "${ICON_OVERRIDE}" ]] || { ok=0; detail="${detail} icons='${raw}'"; }
-    raw="$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null || true)"
-    [[ "${raw}" == "${THEME_GTK}" ]] || { ok=0; detail="${detail} xfwm='${raw}'"; }
-    [[ -n "${detail}" ]] || detail="GTK/icons/xfwm set"
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "xfconf theme/icon values" "${skip_msg}"
   else
-    ok=0; detail="xfconfd not available"
+    ok=1; detail=""
+    if xfconf_ok; then
+      raw="$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)"
+      [[ "${raw}" == "${THEME_GTK}" ]] || { ok=0; detail="GTK='${raw}'"; }
+      raw="$(xfconf-query -c xsettings -p /Net/IconThemeName 2>/dev/null || true)"
+      [[ "${raw}" == "${ICON_OVERRIDE}" ]] || { ok=0; detail="${detail} icons='${raw}'"; }
+      raw="$(xfconf-query -c xfwm4 -p /general/theme 2>/dev/null || true)"
+      [[ "${raw}" == "${THEME_GTK}" ]] || { ok=0; detail="${detail} xfwm='${raw}'"; }
+      [[ -n "${detail}" ]] || detail="GTK/icons/xfwm set"
+    else
+      ok=0; detail="xfconfd not available"
+    fi
+    pass_fail "xfconf theme/icon values" "${ok}" "${detail}"
   fi
-  pass_fail "xfconf theme/icon values" "${ok}" "${detail}"
 
   # Icon cache
   if [[ -f "${OVERRIDE_THEME}/icon-theme.cache" ]]; then
@@ -2604,7 +2918,12 @@ cmd_verify() {
   fi
   pass_fail "no xfce/plank coredumps" "${ok}" "${detail}"
 
-  verify_primary_and_panel
+  if [[ "${skip_session}" -eq 1 ]]; then
+    pass_skip "panel output Primary / xrandr primary" "${skip_msg}"
+    pass_skip "panel on primary monitor" "${skip_msg}"
+  else
+    verify_primary_and_panel
+  fi
   verify_boot_order
 
   if xp_login_is_installed; then
@@ -2710,6 +3029,7 @@ cmd_install() {
   if ! preflight_deps; then
     die "Preflight failed. Install the missing packages (or fix PATH) and re-run."
   fi
+  import_target_session_env
   record_install_start
   backup_xfce_config
   if [[ "${DO_STEP_PACKAGES}" -eq 1 ]]; then
@@ -2724,6 +3044,7 @@ cmd_install() {
     download_zips
     install_themes
     apply_appearance
+    fix_target_home_ownership
   fi
   if [[ "${DO_STEP_THUNAR}" -eq 1 ]]; then
     if [[ "${DO_STEP_THEME}" -eq 0 ]]; then
@@ -2732,20 +3053,28 @@ cmd_install() {
     fi
     install_folder_override
     install_thunar_launcher
+    fix_target_home_ownership
   fi
   if [[ "${DO_STEP_PANEL}" -eq 1 ]]; then
     apply_panel
+    fix_target_home_ownership
   fi
   if [[ "${DO_STEP_PLANK}" -eq 1 ]]; then
     apply_plank
+    fix_target_home_ownership
   fi
   if [[ "${DO_STEP_DISPLAY}" -eq 1 ]]; then
     apply_displays_from_monitors_xml
     install_display_layout_autostart
+    fix_target_home_ownership
   fi
   if xfce_session_live; then
     if [[ "${DO_STEP_THUNAR}" -eq 1 ]]; then
-      thunar -q >/dev/null 2>&1 || true
+      if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+        run_as_target thunar -q >/dev/null 2>&1 || true
+      else
+        thunar -q >/dev/null 2>&1 || true
+      fi
     fi
     if [[ "${DO_STEP_PANEL}" -eq 1 || "${DO_STEP_DISPLAY}" -eq 1 ]]; then
       ensure_panel_running || warn "panel is not running"
