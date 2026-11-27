@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.9.0"
+VERSION="1.10.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -56,6 +56,7 @@ WEB_GREETER_YML="/etc/lightdm/web-greeter.yml"
 NODY_BIN="/opt/nody-greeter/nody-greeter"
 NODY_LINK="/usr/bin/nody-greeter"
 XGREETER="/etc/lightdm/Xgreeter"
+XGREETER_MARK="Managed by xfce-xp-luna-automated-setup (setup-xp-login.sh Xgreeter)"
 XFCE_DESKTOP="/usr/share/xsessions/xfce.desktop"
 GNOME_DESKTOP="/usr/share/wayland-sessions/gnome.desktop"
 NODE_VERSION="18.20.8"
@@ -175,7 +176,8 @@ print_tty_recovery() {
 If the machine boots to a black screen, press Ctrl+Alt+F3, log in as yourself, and check:
 
   systemctl status display-manager ${gdm_unit} lightdm --no-pager
-  journalctl -b -u gdm -u gdm3 -u display-manager --no-pager
+  journalctl -b -u gdm -u gdm3 -u lightdm -u display-manager --no-pager
+  sudo tail -n 50 /var/log/lightdm/lightdm.log /var/log/lightdm/seat0-greeter.log
   cat /etc/X11/default-display-manager
   readlink -f /etc/systemd/system/display-manager.service
   grep -E '^(Session|XSession|SessionType)=' /var/lib/AccountsService/users/\$USER
@@ -333,6 +335,7 @@ apply_login_package_lists() {
       )
       ;;
   esac
+  append_nody_runtime_pkgs
 }
 
 init_distro() {
@@ -392,6 +395,92 @@ pkg_installed() {
       ;;
   esac
 }
+
+# Pick the first package name that is installed or available, else the first candidate.
+pick_available_pkg() {
+  local cand
+  if [ "$#" -eq 0 ]; then
+    return 1
+  fi
+  for cand in "$@"; do
+    if pkg_installed "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+    case "${DISTRO}" in
+      debian)
+        if command -v apt-cache >/dev/null 2>&1 && apt-cache show "$cand" >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+        ;;
+      *)
+        if command -v dnf >/dev/null 2>&1 && dnf list --available "$cand" >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "$1"
+}
+
+# Electron/nody-greeter runtime libraries. Build -dev packages do not always
+# pull libnss3, libgbm, or libasound, and a missing one leaves a black greeter.
+append_nody_runtime_pkgs() {
+  local line p already already_p list
+  if [ "${DISTRO}" = debian ]; then
+    list='libnss3
+libgbm1
+libdrm2
+libxkbcommon0
+libxcomposite1
+libxdamage1
+libxfixes3
+libxrandr2
+libx11-xcb1
+libxss1
+libpango-1.0-0
+libcairo2
+libasound2t64 libasound2
+libgtk-3-0t64 libgtk-3-0
+libatk-bridge2.0-0t64 libatk-bridge2.0-0
+libatspi2.0-0t64 libatspi2.0-0
+libcups2t64 libcups2'
+  else
+    list='nss
+mesa-libgbm
+alsa-lib
+at-spi2-atk
+gtk3
+libXScrnSaver
+libdrm
+libxkbcommon
+libXcomposite
+libXdamage
+libXrandr
+cups-libs
+pango
+cairo
+libX11'
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # shellcheck disable=SC2086
+    p="$(pick_available_pkg $line)"
+    already=0
+    for already_p in "${REQUIRED_PKGS[@]}"; do
+      if [ "$already_p" = "$p" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" -eq 0 ] && REQUIRED_PKGS+=("$p")
+  done <<EOF
+${list}
+EOF
+}
+
 
 pkg_install_command() {
   if [ "$#" -eq 0 ]; then
@@ -1483,7 +1572,15 @@ set_web_greeter_theme() {
   info "Setting greeter theme to WelcomeXP in ${yml}"
   if [ "$DRY_RUN" -eq 1 ]; then
     printf 'WOULD: set theme: WelcomeXP in %s\n' "$yml"
+    if is_virtual_machine; then
+      printf 'WOULD: set screensaver_timeout: 0 in %s (VM)\n' "$yml"
+    fi
     return 0
+  fi
+  if is_virtual_machine; then
+    export XP_VM_SCREENSAVER=1
+  else
+    unset XP_VM_SCREENSAVER || true
   fi
   python3 - "$yml" <<'PYTHEME'
 import pathlib, sys
@@ -1502,6 +1599,10 @@ for line in lines:
         indent = line[:len(line) - len(line.lstrip())]
         out.append(f"{indent}theme: WelcomeXP\n")
         done = True
+        continue
+    if in_greeter and line.lstrip().startswith("screensaver_timeout:") and __import__("os").environ.get("XP_VM_SCREENSAVER") == "1":
+        indent = line[:len(line) - len(line.lstrip())]
+        out.append(f"{indent}screensaver_timeout: 0\n")
         continue
     out.append(line)
 if not done:
@@ -1530,6 +1631,52 @@ autologin-user=
 greeter-wrapper=${XGREETER}
 EOF
   chmod 644 "$DROPIN"
+}
+
+xgreeter_body() {
+  cat <<EOF
+#!/bin/bash
+# ${XGREETER_MARK}.
+# Revert with: sudo ${SCRIPT_PATH} --revert
+#
+# nody-greeter is Electron/Chromium. On QXL/SPICE (and other 2D virtual
+# GPUs) the hardware GL path often draws a black greeter. Upstream only
+# adds --no-sandbox to this wrapper on Fedora, so Ubuntu also hits the
+# unprivileged user-namespace sandbox restriction. This wrapper always
+# uses software rendering and disables the Chromium sandbox.
+if command -v xsetroot >/dev/null 2>&1; then
+  xsetroot -cursor_name left_ptr || true
+fi
+if command -v xset >/dev/null 2>&1; then
+  xset s off -dpms || true
+fi
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export ELECTRON_OZONE_PLATFORM_HINT=x11
+export GDK_BACKEND=x11
+exec "\$@" --no-sandbox --disable-gpu --disable-gpu-sandbox --disable-gpu-compositing
+EOF
+}
+
+xgreeter_is_correct() {
+  [ -f "$XGREETER" ] || return 1
+  [ -x "$XGREETER" ] || return 1
+  grep -qF "$XGREETER_MARK" "$XGREETER" || return 1
+  grep -q -- '--disable-gpu' "$XGREETER" || return 1
+  grep -q -- '--no-sandbox' "$XGREETER" || return 1
+  grep -q 'LIBGL_ALWAYS_SOFTWARE=1' "$XGREETER" || return 1
+}
+
+write_xgreeter() {
+  info "Writing ${XGREETER} (software GL, --no-sandbox, --disable-gpu)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: write %s (LIBGL_ALWAYS_SOFTWARE=1, exec greeter --no-sandbox --disable-gpu --disable-gpu-sandbox --disable-gpu-compositing)\n' "$XGREETER"
+    return 0
+  fi
+  mkdir -p "$(dirname "$XGREETER")"
+  xgreeter_body > "$XGREETER"
+  chmod 755 "$XGREETER"
 }
 
 session_scope_dropin_body() {
@@ -1639,6 +1786,7 @@ install_nody() {
   if [ ! -e "$NODY_LINK" ]; then
     ln -s "$NODY_BIN" "$NODY_LINK"
   fi
+  chmod -R a+rX /opt/nody-greeter 2>/dev/null || true
 }
 
 selinux_relabel() {
@@ -1865,6 +2013,7 @@ EOF
     install_nody
     install_theme
     set_web_greeter_theme
+    write_xgreeter
     write_dropin
     ensure_allow_greeter "$XFCE_DESKTOP"
     ensure_allow_greeter "$GNOME_DESKTOP"
@@ -2055,6 +2204,27 @@ do_verify() {
     fi
   else
     fail "${WEB_GREETER_YML} not present (until install)"
+  fi
+  if xgreeter_is_correct; then
+    pass "${XGREETER} uses software GL, --no-sandbox, and --disable-gpu"
+  elif [ ! -f "$XGREETER" ]; then
+    fail "${XGREETER} not present (until install)"
+  else
+    fail "${XGREETER} is missing software-GL / --no-sandbox / --disable-gpu (re-run sudo ${SCRIPT_PATH} install)"
+  fi
+  if [ -f "${THEME_DEST}/index.html" ]; then
+    case "$THEME_DEST" in
+      /home/*)
+        fail "WelcomeXP theme is under /home (${THEME_DEST}); the lightdm user cannot read it"
+        ;;
+      *)
+        if [ -n "$(find "$THEME_DEST" ! -perm -o=r -print -quit 2>/dev/null)" ]; then
+          fail "${THEME_DEST} is not world-readable; the lightdm user may see a black greeter"
+        else
+          pass "WelcomeXP theme at ${THEME_DEST} is world-readable and not under /home"
+        fi
+        ;;
+    esac
   fi
   [ -f "$XFCE_DESKTOP" ] && pass "XFCE session file: ${XFCE_DESKTOP}" || fail "Missing XFCE session file"
   [ -f "$GNOME_DESKTOP" ] && pass "GNOME session file: ${GNOME_DESKTOP}" || fail "Missing GNOME session file"
@@ -2335,6 +2505,7 @@ if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 1 ] && ! is_root; then
   if [ "$DO_STEP_ENABLE" -eq 1 ]; then
     info "Would copy ${WELCOMEXP_SRC} -> ${THEME_DEST}"
     info "Would write ${DROPIN} with greeter-session=nody-greeter, user-session=xfce, autologin off"
+    info "Would write ${XGREETER} with LIBGL_ALWAYS_SOFTWARE=1 and --no-sandbox --disable-gpu"
     info "Would set ${WEB_GREETER_YML} theme to WelcomeXP"
     info "Would add X-LightDM-Allow-Greeter=true to ${XFCE_DESKTOP} and ${GNOME_DESKTOP}"
     info "Would set AccountsService session for ${TARGET_USER} to xfce"
