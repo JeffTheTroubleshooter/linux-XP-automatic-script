@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -1550,6 +1550,73 @@ switch_dm_to_lightdm() {
   run systemctl disable "$GDM_SERVICE" || warn "Could not disable ${GDM_SERVICE}"
 }
 
+is_virtual_machine() {
+  if have systemd-detect-virt && systemd-detect-virt -q >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -r /sys/class/dmi/id/product_name ]; then
+    case "$(tr '[:upper:]' '[:lower:]' < /sys/class/dmi/id/product_name)" in
+      *kvm*|*qemu*|*virtualbox*|*vmware*|*virtual*|*bochs*|*xen*) return 0 ;;
+    esac
+  fi
+  grep -qiE 'hypervisor' /proc/cpuinfo 2>/dev/null
+}
+
+gdm_custom_conf() {
+  if [ -f /etc/gdm3/custom.conf ]; then
+    printf '%s\n' /etc/gdm3/custom.conf
+  elif [ -f /etc/gdm/custom.conf ]; then
+    printf '%s\n' /etc/gdm/custom.conf
+  elif [ "${DISTRO:-}" = debian ]; then
+    printf '%s\n' /etc/gdm3/custom.conf
+  else
+    printf '%s\n' /etc/gdm/custom.conf
+  fi
+}
+
+# QXL (and similar) VMs often get a black GDM greeter when Wayland is on.
+# Force Xorg only on detected VMs; leave bare-metal Wayland alone.
+disable_gdm_wayland_if_vm() {
+  local conf
+  is_virtual_machine || return 0
+  conf="$(gdm_custom_conf)"
+  info "VM detected; setting WaylandEnable=false in ${conf} so the GDM greeter uses Xorg"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: backup %s and set WaylandEnable=false under [daemon]\n' "$conf"
+    return 0
+  fi
+  if [ -f "$conf" ]; then
+    backup_file "$conf"
+  else
+    mkdir -p "$(dirname "$conf")"
+    printf '%s\n' '[daemon]' 'WaylandEnable=false' > "$conf"
+    return 0
+  fi
+  python3 - "$conf" <<'PYCONF'
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+text = path.read_text() if path.exists() else "[daemon]\n"
+lines = text.splitlines()
+out, done = [], False
+for line in lines:
+    if re.match(r"\[daemon\]\s*$", line, re.I):
+        out.append(line)
+        if not done:
+            out.append("WaylandEnable=false")
+            done = True
+        continue
+    if re.match(r"#?WaylandEnable\s*=", line, re.I):
+        continue
+    out.append(line)
+if not done:
+    if out and out[-1] != "":
+        out.append("")
+    out.extend(["[daemon]", "WaylandEnable=false"])
+path.write_text("\n".join(out) + "\n")
+PYCONF
+}
+
 switch_dm_to_gdm() {
   info "Enabling ${GDM_UNIT} first, then disabling LightDM, so a display manager stays selected for the next boot"
   resolve_gdm_paths || true
@@ -1558,6 +1625,7 @@ switch_dm_to_gdm() {
   fi
   disable_lightdm_unit
   restore_default_display_manager
+  disable_gdm_wayland_if_vm
   if [ "$DRY_RUN" -eq 0 ]; then
     info "display-manager.service -> $(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || printf missing)"
     if [ -f /etc/X11/default-display-manager ]; then

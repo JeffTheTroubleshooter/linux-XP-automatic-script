@@ -72,7 +72,7 @@ The distro is read from `/etc/os-release`. For tests only, you can set `XP_FORCE
 | `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. |
 | `--uninstall` | Same as `--remove`. |
 | `--dry-run` | Show the prompts and the plan for install (the default), `--remove`, `--xp-login`, or `--xp-login-revert`, and change nothing. |
-| `-y`, `--yes` | Answer yes to every prompt, including Proceed and destructive confirms. Use this for non-interactive runs. |
+| `-y`, `--yes` | Answer yes to prompts, including Proceed and destructive confirms. Does **not** install the optional XP Welcome login screen unless you also pass `--xp-login`. Use this for non-interactive runs. |
 | `--purge-packages` | With `--remove` only: `sudo dnf remove` or `sudo apt-get remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
 | `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). Warns that this replaces GDM for GNOME too. |
@@ -226,7 +226,7 @@ sudo systemctl set-default graphical.target
 sudo reboot
 ```
 
-If `systemctl status gdm3` (or `gdm`) shows the display manager is running but the screen is still black, force GDM to Xorg: in `/etc/gdm3/custom.conf` (Ubuntu) or `/etc/gdm/custom.conf` (Fedora), under `[daemon]`, set `WaylandEnable=false` (uncomment it if it is already there), then reboot. This is common in a QXL VM.
+If `systemctl status gdm3` (or `gdm`) shows the display manager is running but the screen is still black, force GDM to Xorg: in `/etc/gdm3/custom.conf` (Ubuntu) or `/etc/gdm/custom.conf` (Fedora), under `[daemon]`, set `WaylandEnable=false` (uncomment it if it is already there), then reboot. This is common in a QXL VM. On a detected VM, `--xp-login-revert` now sets `WaylandEnable=false` itself.
 
 If the greeter appears but a login goes black, the saved session may still be `xfce` from the WelcomeXP install. Reset it to Ubuntu GNOME (`ubuntu`) or Fedora GNOME (`gnome`):
 

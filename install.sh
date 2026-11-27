@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.8.0"
+VERSION="1.9.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -158,13 +158,16 @@ Usage:
                                 fix (sudo; no display-manager change, no reboot)
   ${SCRIPT_NAME} --session NAME Set the default session to xfce, gnome, or ubuntu (sudo)
   ${SCRIPT_NAME} --dry-run      Show the install (or other action's) plan only
-  ${SCRIPT_NAME} -y, --yes      Answer yes to every prompt (non-interactive)
+  ${SCRIPT_NAME} -y, --yes      Answer yes to prompts (non-interactive).
+                                Does not install the optional XP Welcome
+                                login screen unless you also pass --xp-login
   --help                        Show this help
 
 Install and remove ask y/N before each step, print a short summary, then
-ask Proceed? [y/N]. Destructive actions (remove, --purge-packages, XP login
-revert, and the optional login-screen install) default to No if you just
-press Enter. --yes answers yes to all of those, including Proceed.
+ask Proceed? [y/N]. Destructive actions (remove, --purge-packages, and XP
+login revert) default to No if you just press Enter. --yes answers yes to
+those, including Proceed. The optional XP Welcome login screen is installed
+only when you pass --xp-login (and confirm, or also pass --yes).
 
 If stdin is not a terminal and you did not pass --yes, the script aborts
 unless answers are piped in. --dry-run still shows the prompts and the
@@ -2984,6 +2987,8 @@ cmd_install() {
     else
       DO_XP_LOGIN=0
     fi
+  elif [[ "${ASSUME_YES}" -eq 1 ]]; then
+    log "Leaving the login screen unchanged. --yes does not install WelcomeXP unless you also pass --xp-login."
   else
     xp_login_warning
     if confirm "Optional: also install the XP Welcome login screen? This replaces GDM for XFCE and GNOME until you revert." n; then
