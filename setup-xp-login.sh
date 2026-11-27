@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.8.0"
+VERSION="1.9.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -561,10 +561,64 @@ with_node18() {
   env HOME="$home" PATH="${prefix}/bin:${PATH}" "$@"
 }
 
+target_group() {
+  id -gn "$TARGET_USER" 2>/dev/null || printf '%s\n' "$TARGET_USER"
+}
+
+path_is_under_target_home() {
+  local path home
+  home="$(user_home)"
+  path="$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")"
+  case "$path" in
+    "$home"|"$home"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+chown_target_tree() {
+  local path="$1"
+  [ -e "$path" ] || return 0
+  path_is_under_target_home "$path" || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: chown -R %s:%s %s\n' "$TARGET_USER" "$(target_group)" "$path"
+    return 0
+  fi
+  chown -R "$TARGET_USER:$(target_group)" "$path"
+}
+
+# Reown (or create and own) every user-home tree this script later writes as
+# TARGET_USER. Earlier sudo runs often left ~/.cache/xfce-xp-luna-setup root-owned,
+# so `sudo -u $TARGET_USER npm install` failed with EACCES on node_modules.
+ensure_target_work_dirs() {
+  local home cache
+  home="$(user_home)"
+  cache="${home}/.cache/xfce-xp-luna-setup"
+  if ! is_root || [ "$TARGET_USER" = root ]; then
+    if [ "$DRY_RUN" -eq 0 ]; then
+      mkdir -p "$cache" "$BASE_DIR"
+    fi
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: mkdir -p and chown -R %s:%s %s %s %s %s\n' \
+      "$TARGET_USER" "$(target_group)" "$cache" "$BASE_DIR" "$(nvm_dir)" "${home}/.npm"
+    return 0
+  fi
+  mkdir -p "$cache" "$BASE_DIR" "$(nvm_dir)" "${home}/.npm"
+  info "Ensuring ${TARGET_USER} owns the WelcomeXP work, nvm, and npm directories (reown leftover root-owned files)"
+  chown_target_tree "$cache"
+  chown_target_tree "$BASE_DIR"
+  chown_target_tree "$(nvm_dir)"
+  chown_target_tree "${home}/.npm"
+}
+
 run_as_target() {
   local home
   home="$(user_home)"
-  if is_root; then
+  # Always reown work dirs first so a root-owned leftover clone/cache cannot
+  # make npm or nvm fail with EACCES.
+  ensure_target_work_dirs
+  if is_root && [ "$TARGET_USER" != root ]; then
     run sudo -u "$TARGET_USER" env HOME="$home" PATH="$(node_prefix)/bin:${PATH}" "$@"
   else
     run env HOME="$home" PATH="$(node_prefix)/bin:${PATH}" "$@"
@@ -733,20 +787,22 @@ restore_accounts_session() {
 
 fetch_sources() {
   adopt_existing_root_cache
-  if [ "$DRY_RUN" -eq 0 ]; then
-    mkdir -p "$BASE_DIR"
-  fi
   if ! have git; then
     die "git is required to clone WelcomeXP and nody-greeter. Install it with:
   $(pkg_install_command git)then re-run this script."
   fi
+  if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$BASE_DIR"
+  fi
+  # Reown leftovers from earlier sudo clones before (or instead of) a new clone.
+  ensure_target_work_dirs
   if [ ! -f "${WELCOMEXP_SRC}/index.html" ]; then
     info "Cloning WelcomeXP ${WELCOMEXP_TAG}"
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf 'WOULD: git clone --depth 1 --branch %s %s %s\n' "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC"
+      printf 'WOULD: git clone --depth 1 --branch %s %s %s (as %s)\n' "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC" "$TARGET_USER"
     else
       rm -rf "$WELCOMEXP_SRC"
-      git clone --depth 1 --branch "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC"
+      run_as_target git clone --depth 1 --branch "$WELCOMEXP_TAG" "$WELCOMEXP_REPO" "$WELCOMEXP_SRC"
     fi
   else
     info "WelcomeXP sources already present at ${WELCOMEXP_SRC}"
@@ -754,17 +810,18 @@ fetch_sources() {
   if [ ! -f "${NODY_SRC}/package.json" ]; then
     info "Cloning nody-greeter ${NODY_TAG}"
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf 'WOULD: git clone --depth 1 --recurse-submodules --branch %s %s %s\n' "$NODY_TAG" "$NODY_REPO" "$NODY_SRC"
+      printf 'WOULD: git clone --depth 1 --recurse-submodules --branch %s %s %s (as %s)\n' "$NODY_TAG" "$NODY_REPO" "$NODY_SRC" "$TARGET_USER"
     else
       rm -rf "$NODY_SRC"
-      git clone --depth 1 --recurse-submodules --branch "$NODY_TAG" "$NODY_REPO" "$NODY_SRC"
+      run_as_target git clone --depth 1 --recurse-submodules --branch "$NODY_TAG" "$NODY_REPO" "$NODY_SRC"
     fi
   else
     info "nody-greeter sources already present at ${NODY_SRC}"
     if [ "$DRY_RUN" -eq 0 ] && [ -f "${NODY_SRC}/.gitmodules" ]; then
-      git -C "$NODY_SRC" submodule update --init --recursive || warn "Could not update nody-greeter submodules"
+      run_as_target git -C "$NODY_SRC" submodule update --init --recursive || warn "Could not update nody-greeter submodules"
     fi
   fi
+  ensure_target_work_dirs
 }
 
 find_tahoma_dir() {
@@ -834,6 +891,7 @@ copy_welcome_fonts() {
   else
     info "Optional Franklin Gothic FRADMIT.TTF was not found; skipping"
   fi
+  ensure_target_work_dirs
 }
 
 nvm_dir() {
@@ -868,7 +926,8 @@ NODE_VERSION=${NODE_VERSION}
 TARGET_USER=${TARGET_USER}
 EOF
   if is_root && [ "$TARGET_USER" != root ]; then
-    chown "$TARGET_USER:" "$marker" 2>/dev/null || true
+    chown "$TARGET_USER:$(target_group)" "$marker" 2>/dev/null || true
+    chown_target_tree "$(dirname "$marker")"
   fi
 }
 
@@ -953,9 +1012,7 @@ install_nvm_official() {
   fi
   chmod 755 "$install_sh"
   mkdir -p "$dir"
-  if is_root && [ "$TARGET_USER" != root ]; then
-    chown "$TARGET_USER:" "$dir"
-  fi
+  ensure_target_work_dirs
   # PROFILE=/dev/null skips editing bashrc; this script sources nvm.sh directly.
   if ! run_as_target env NVM_DIR="$dir" PROFILE=/dev/null NPM_CONFIG_PREFIX= npm_config_prefix= bash "$install_sh"; then
     rm -f "$install_sh"
@@ -1291,9 +1348,10 @@ build_nody() {
   fi
   info "Building nody-greeter 1.6.2 with Node ${NODE_VERSION} (this can take several minutes)"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'WOULD: npm install && npm run rebuild && npm run build  (in %s, Node %s)\n' "$NODY_SRC" "$NODE_VERSION"
+    printf 'WOULD: npm install && npm run rebuild && npm run build  (in %s, Node %s, as %s)\n' "$NODY_SRC" "$NODE_VERSION" "$TARGET_USER"
     return 0
   fi
+  ensure_target_work_dirs
   run_as_target bash -c 'set -euo pipefail; cd "$1"; node -v; npm install; npm run rebuild; npm run build' bash "$NODY_SRC"
   nody_is_built || die "Build finished but ${NODY_SRC}/build/unpacked is missing the greeter binary"
   info "Build complete"
