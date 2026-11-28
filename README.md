@@ -20,23 +20,24 @@ With no arguments, `install.sh` opens a menu:
 
 1. Install — install the XP Luna desktop look.
 2. Verify — check that the desktop look is in place (no changes, except known panel-plugin name fixes when you are in XFCE).
-3. Remove — undo what this script added. Asks whether to also remove packages this script installed (default No).
+3. Remove — undo what this script added. Asks whether to also remove packages this script installed (default No). If the XP login screen was installed, it first reverts to GDM, then asks whether to also remove the XP login software (nody-greeter, the WelcomeXP theme, and LightDM if this script installed it; default No). GDM is never removed.
 4. Install XP Welcome login screen — optional login-screen install (uses `setup-xp-login.sh`).
 5. Revert XP login to GDM — switch the login screen back to GDM.
 6. Apply the 5-second login stop-timeout fix — only the short hang-timeout fix.
 7. Quit
 
-Install, remove, and login-screen steps ask y/N, then show a short summary, then ask `Proceed? [y/N]`. Theme and package-install steps default to Yes if you press Enter. Destructive steps (remove, the package-removal prompt, login-screen install or revert) default to No.
+Install, remove, and login-screen steps ask y/N, then show a short summary, then ask `Proceed? [y/N]`. Theme and package-install steps default to Yes if you press Enter. Destructive steps (remove, the package-removal prompt, the XP-login-software prompt, login-screen install or revert) default to No.
 
 ## install.sh options
 
 - `--install` — Run the desktop install (same as menu item 1). Prompts unless you also pass `--yes`.
 - `--skip-packages` — Install without using `dnf` or `apt`. Use this when the required packages are already installed.
 - `--verify` — Run the install checks only (same as menu item 2).
-- `--remove` / `--uninstall` — Revert everything this script added (same as menu item 3). Confirms first (default No). Then lists packages recorded in the install-time manifest (packages this script installed, never ones that were already on the system) and asks: `Also remove these packages with sudo apt-get remove?` or `sudo dnf remove?` `[y/N]` (default No).
+- `--remove` / `--uninstall` — Revert everything this script added (same as menu item 3). Confirms first (default No). Then lists packages recorded in the install-time manifest (packages this script installed, never ones that were already on the system) and asks: `Also remove these packages with sudo apt-get remove?` or `sudo dnf remove?` `[y/N]` (default No). If the XP login was installed, after you agree to revert to GDM it lists the XP login software and asks: `Also remove this XP login software?` `[y/N]` (default No). That software is nody-greeter, the WelcomeXP theme, and LightDM only if this script installed it (if there is no install-time record, the prompt says clearly that LightDM was added for the XP login but may have already been present). GDM is never removed. Before LightDM is removed, GDM is enabled and LightDM is disabled so the next boot still has a login.
 - `--purge-packages` — Use with `--remove` only. Remove those manifest packages without asking (already yes). Pre-existing packages are never removed.
+- `--purge-xp-login` — Use with `--remove` only. After reverting the XP login to GDM, also remove nody-greeter, the WelcomeXP theme, and LightDM if this script installed it, without asking (already yes). A pre-existing LightDM is never removed. GDM is never removed.
 - `--dry-run` — Show the prompts and the plan, and change nothing. Works with install (the default if you pass only `--dry-run`), `--remove`, `--xp-login`, and `--xp-login-revert`.
-- `-y` / `--yes` — Answer yes to prompts, including Proceed and most destructive confirms, so you can run non-interactively. Does not install the optional XP Welcome login screen unless you also pass `--xp-login`. On `--remove`, packages are kept unless you also pass `--purge-packages`.
+- `-y` / `--yes` — Answer yes to prompts, including Proceed and most destructive confirms, so you can run non-interactively. Does not install the optional XP Welcome login screen unless you also pass `--xp-login`. On `--remove`, packages are kept unless you also pass `--purge-packages`, and the XP login software is kept unless you also pass `--purge-xp-login`.
 - `--reset-dock` — On install, rebuild Plank pins from the current GNOME favorite-apps list instead of keeping an existing dock.
 - `--xp-login` — Also install the optional WelcomeXP LightDM login screen (see below). Warns that this replaces GDM for GNOME too. Does not restart the running display manager.
 - `--xp-login-revert` — Switch the login screen back to GDM. Does not restart the running display manager. Confirms first (default No). Also removes this project's 5-second login-session stop-timeout drop-in if it is present.
@@ -44,7 +45,7 @@ Install, remove, and login-screen steps ask y/N, then show a short summary, then
 - `--session NAME` — Set the default session to `xfce`, `gnome`, or `ubuntu` (needs sudo).
 - `--help` — Show help.
 
-`--purge-packages` can only be used with `--remove`.
+`--purge-packages` and `--purge-xp-login` can only be used with `--remove`.
 
 ## setup-xp-login.sh
 
@@ -66,7 +67,8 @@ Options:
 - `--verify` — Check files and config. Does not switch the display manager.
 - `--dry-run` — Print what install (or the other action) would do, and change nothing.
 - `--revert` — Restore GDM and backed-up login configs (needs sudo).
-- `--purge` — With `--revert`, also remove nody-greeter and the WelcomeXP theme.
+- `--purge` — With `--revert`, also remove nody-greeter and the WelcomeXP theme, and LightDM if this script installed it (never a pre-existing LightDM; never GDM). GDM is enabled and LightDM is disabled before the lightdm package is removed.
+- `--purge-lightdm` — With `--revert --purge`, also remove LightDM when there is no install-time record (it was added for the XP login, but may have already been present). Still never removes GDM or a recorded pre-existing LightDM.
 - `--purge-nvm` — With `--revert`, also remove nvm if this script installed it.
 - `--fast-stop` — Apply only the 5-second login-session stop-timeout fix (needs sudo).
 - `--session NAME` — Set the user's default session to `xfce`, `gnome`, or `ubuntu`.

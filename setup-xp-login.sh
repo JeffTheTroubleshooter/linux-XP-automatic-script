@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.12.0"
+VERSION="1.13.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -43,6 +43,10 @@ WELCOMEXP_SRC="${BASE_DIR}/WelcomeXP"
 NODY_SRC="${BASE_DIR}/nody-greeter"
 BACKUP_DIR="${BASE_DIR}/backup"
 STATE_FILE="${BACKUP_DIR}/state.env"
+LOGIN_CACHE_DIR="$(user_home)/.cache/xfce-xp-luna-setup"
+LUNA_BACKUP_ROOT="$(user_home)/.config/xfce4/xp-luna-setup-backup"
+LIGHTDM_MANIFEST_NAME="lightdm-installed-by-script.txt"
+LIGHTDM_PREEXISTING_NAME="lightdm-already-present"
 WELCOMEXP_REPO="https://github.com/mshernandez5/WelcomeXP.git"
 WELCOMEXP_TAG="v0.4.2"
 NODY_REPO="https://github.com/JezerM/nody-greeter.git"
@@ -91,6 +95,7 @@ DO_SESSION=0
 DO_FAST_STOP=0
 DRY_RUN=0
 PURGE=0
+PURGE_LIGHTDM=0
 ASSUME_YES=0
 SESSION_NAME=""
 FAILS=0
@@ -117,8 +122,16 @@ Usage:
   ${SCRIPT_NAME} --dry-run       Print what install would do
   ${SCRIPT_NAME} --revert        Restore GDM and backed-up configs (requires sudo)
   ${SCRIPT_NAME} --session NAME  Set the user's default session (xfce, gnome, or ubuntu)
-  ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the theme
-  ${SCRIPT_NAME} --purge-nvm     With --revert, also remove nvm if this script installed it
+  ${SCRIPT_NAME} --purge         With --revert, also remove nody-greeter and the
+                                WelcomeXP theme, and LightDM if this script
+                                installed it (never a pre-existing LightDM;
+                                never GDM)
+  ${SCRIPT_NAME} --purge-lightdm With --revert --purge, also remove LightDM
+                                when there is no install-time record (it was
+                                added for the XP login; still never GDM, and
+                                never a recorded pre-existing LightDM)
+  ${SCRIPT_NAME} --purge-nvm     With --revert, also remove nvm if this script
+                                installed it
   ${SCRIPT_NAME} --fast-stop     Apply only the 5s login-session stop-timeout fix (sudo)
   ${SCRIPT_NAME} -y, --yes       Answer yes to every prompt (non-interactive)
 
@@ -406,6 +419,178 @@ pkg_installed() {
       ;;
   esac
 }
+
+# LightDM origin record. Written at XP-login install time so Remove can
+# uninstall LightDM only when this script installed it. GDM is never removed.
+lightdm_record_search_dirs() {
+  local home cand
+  home="$(user_home)"
+  for cand in \
+    "$BACKUP_DIR" \
+    "$LOGIN_CACHE_DIR" \
+    "$LUNA_BACKUP_ROOT" \
+    "${home}/.cache/xfce-xp-luna-setup" \
+    "${home}/.config/xfce4/xp-luna-setup-backup" \
+    "${home}/.cache/xfce-xp-luna-setup/welcomexp-login/backup" \
+    "${home}/welcomexp-login/backup" \
+    /root/.cache/xfce-xp-luna-setup \
+    /root/.config/xfce4/xp-luna-setup-backup \
+    /root/.cache/xfce-xp-luna-setup/welcomexp-login/backup \
+    /root/welcomexp-login/backup
+  do
+    [ -n "$cand" ] && printf '%s\n' "$cand"
+  done | awk 'NF && !seen[$0]++'
+}
+
+# script | preexisting | unknown
+lightdm_record_status() {
+  local dir
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    if [ -e "${dir}/${LIGHTDM_MANIFEST_NAME}" ]; then
+      printf '%s\n' script
+      return 0
+    fi
+  done < <(lightdm_record_search_dirs)
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    if [ -e "${dir}/${LIGHTDM_PREEXISTING_NAME}" ]; then
+      printf '%s\n' preexisting
+      return 0
+    fi
+  done < <(lightdm_record_search_dirs)
+  printf '%s\n' unknown
+}
+
+write_lightdm_record() {
+  local kind="$1" dir dest
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: record LightDM as %s in the install-time manifest\n' "$kind"
+    return 0
+  fi
+  for dir in "$LOGIN_CACHE_DIR" "$LUNA_BACKUP_ROOT" "$BACKUP_DIR"; do
+    [ -n "$dir" ] || continue
+    mkdir -p "$dir"
+    if [ "$kind" = script ]; then
+      dest="${dir}/${LIGHTDM_MANIFEST_NAME}"
+      cat > "$dest" <<EOF
+# LightDM was not already installed when the XP login script first ran.
+# Used by --remove (XP login software prompt or --purge-xp-login).
+# Never add a pre-existing LightDM. Never remove GDM.
+lightdm
+EOF
+    else
+      dest="${dir}/${LIGHTDM_PREEXISTING_NAME}"
+      printf '%s\n' "# LightDM was already installed when the XP login script first ran. Do not remove it." > "$dest"
+    fi
+    if [ "$(id -u)" -eq 0 ] && [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != root ]; then
+      chown "${TARGET_USER}:$(target_group)" "$dest" 2>/dev/null || true
+    fi
+  done
+  info "Recorded LightDM as ${kind} at install time"
+}
+
+# Snapshot LightDM's presence on first call, then write the origin record
+# once it is known. Only writes if none exists yet (idempotent). Does not
+# record "script-installed" until LightDM is actually present and was not
+# at the first snapshot (so a declined package step cannot mark it).
+record_lightdm_origin() {
+  local status
+  if [ -z "${LIGHTDM_WAS_INSTALLED:-}" ]; then
+    if pkg_installed lightdm; then
+      LIGHTDM_WAS_INSTALLED=1
+    else
+      LIGHTDM_WAS_INSTALLED=0
+    fi
+  fi
+  status="$(lightdm_record_status)"
+  if [ "$status" != unknown ]; then
+    return 0
+  fi
+  if [ "$LIGHTDM_WAS_INSTALLED" -eq 1 ]; then
+    write_lightdm_record preexisting
+  elif pkg_installed lightdm; then
+    write_lightdm_record script
+  fi
+}
+
+gdm_is_enabled_now() {
+  local cand en link
+  for cand in ${GDM_SERVICE:-} gdm.service gdm3.service; do
+    [ -n "$cand" ] || continue
+    en="$(systemctl is-enabled "$cand" 2>/dev/null || true)"
+    case "$en" in
+      enabled|enabled-runtime|alias) return 0 ;;
+    esac
+  done
+  link="$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || true)"
+  case "$link" in
+    *gdm*) return 0 ;;
+  esac
+  return 1
+}
+
+# GDM must be the selected display manager before the lightdm package is removed,
+# so the next boot still has a login screen. Never remove GDM packages.
+ensure_gdm_before_removing_lightdm() {
+  info "Making sure GDM is enabled and LightDM is disabled before removing the lightdm package, so the next boot still has a login manager. GDM is never removed."
+  if ! enable_gdm_unit; then
+    die "Refusing to remove LightDM because GDM could not be enabled. LightDM was left installed. GDM was not removed."
+  fi
+  disable_lightdm_unit
+  ensure_default_display_manager_is_gdm || true
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'WOULD: confirm GDM is enabled and lightdm is disabled, then remove the lightdm package (never remove GDM)\n'
+    return 0
+  fi
+  if ! gdm_is_enabled_now; then
+    die "Refusing to remove LightDM because GDM is not enabled. LightDM was left installed. GDM was not removed."
+  fi
+}
+
+remove_lightdm_package() {
+  if ! pkg_installed lightdm; then
+    info "LightDM package is not installed; nothing to remove"
+    return 0
+  fi
+  info "Removing the lightdm package only (GDM is never removed)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    case "${DISTRO}" in
+      debian) printf 'WOULD: DEBIAN_FRONTEND=noninteractive apt-get remove -y lightdm\n' ;;
+      *) printf 'WOULD: dnf remove -y lightdm\n' ;;
+    esac
+    return 0
+  fi
+  case "${DISTRO}" in
+    debian) DEBIAN_FRONTEND=noninteractive apt-get remove -y lightdm ;;
+    *) dnf remove -y lightdm ;;
+  esac
+}
+
+maybe_remove_script_lightdm() {
+  local status
+  status="$(lightdm_record_status)"
+  if [ "$status" = preexisting ]; then
+    info "Leaving LightDM installed (it was already present when the XP login was installed). GDM is never removed."
+    return 0
+  fi
+  if [ "$status" = unknown ] && [ "${PURGE_LIGHTDM:-0}" -ne 1 ]; then
+    info "Leaving LightDM installed (no install-time record). It was added for the XP Welcome login, but it may have already been present. Pass --purge-lightdm to remove it after GDM is enabled. GDM is never removed."
+    return 0
+  fi
+  if [ "$status" = unknown ]; then
+    info "No install-time LightDM record; removing LightDM because --purge-lightdm was passed (it was added for the XP Welcome login). GDM is never removed."
+  else
+    info "Removing LightDM because it was recorded as installed by the XP login script. GDM is never removed."
+  fi
+  ensure_gdm_before_removing_lightdm
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # ensure_gdm_before_removing_lightdm already printed the would-remove line
+    return 0
+  fi
+  remove_lightdm_package
+}
+
 
 # Pick the first package name that is installed or available, else the first candidate.
 pick_available_pkg() {
@@ -1414,6 +1599,7 @@ reassert_gdm_after_packages() {
 install_packages() {
   local -a missing=()
   local p
+  record_lightdm_origin
   while IFS= read -r p; do
     [ -n "$p" ] && missing+=("$p")
   done < <(missing_pkgs)
@@ -1440,6 +1626,7 @@ install_packages() {
   refuse_forced_real_install
   info "Installing packages: ${missing[*]}"
   run_pkg_install "${missing[@]}"
+  record_lightdm_origin
 }
 
 nody_is_built() {
@@ -2137,6 +2324,7 @@ switch_dm_to_gdm() {
 
 do_install() {
   require_root install
+  record_lightdm_origin
   # Install git/curl/tar/build tools (and the full package list when chosen)
   # BEFORE cloning sources. An earlier order called git clone first and
   # failed on a fresh Ubuntu with "git: command not found".
@@ -2274,14 +2462,16 @@ do_revert() {
   if [ "$PURGE" -eq 1 ]; then
     info "Purging nody-greeter and the WelcomeXP theme"
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf 'WOULD: node make uninstall; rm -rf %s\n' "$THEME_DEST"
+      printf 'WOULD: node make uninstall; rm -rf %s /opt/nody-greeter %s\n' "$THEME_DEST" "$NODY_LINK"
     else
       if [ -f "${NODY_SRC}/make.js" ]; then
         (cd "$NODY_SRC" && with_node18 node make uninstall) || warn "nody-greeter uninstall reported an error"
       fi
       rm -rf "$THEME_DEST"
+      rm -rf /opt/nody-greeter
       rm -f "$NODY_LINK"
     fi
+    maybe_remove_script_lightdm
   else
     info "Leaving nody-greeter and ${THEME_DEST} in place (use --purge to remove them)"
   fi
@@ -2546,12 +2736,32 @@ prompt_revert() {
   if [ "$PURGE" -eq 1 ]; then
     if confirm "Also remove the installed nody-greeter binary and WelcomeXP theme?" n; then
       plan+=("Purge nody-greeter and the WelcomeXP theme")
+      case "$(lightdm_record_status)" in
+        script)
+          plan+=("Remove LightDM (recorded as installed by this script) after GDM is enabled; GDM is never removed")
+          ;;
+        preexisting)
+          printf '%s\n' "LightDM will be left installed (it was already present when the XP login was installed)."
+          ;;
+        *)
+          if [ "$PURGE_LIGHTDM" -eq 1 ]; then
+            plan+=("Remove LightDM (no install-time record; it was added for the XP login) after GDM is enabled; GDM is never removed")
+          elif [ "$ASSUME_YES" -eq 1 ]; then
+            printf '%s\n' "LightDM will be left installed (no install-time record; pass --purge-lightdm to remove it). GDM is never removed."
+          elif confirm "Also remove LightDM? There is no install-time record; it was added for the XP Welcome login, but it may have already been present. GDM is never removed." n; then
+            PURGE_LIGHTDM=1
+            plan+=("Remove LightDM (no install-time record; it was added for the XP login) after GDM is enabled; GDM is never removed")
+          fi
+          ;;
+      esac
     else
       PURGE=0
     fi
   fi
   if nvm_was_installed_by_script; then
-    if [ "$ASSUME_YES" -eq 1 ] && [ "$PURGE_NVM" -eq 0 ] && [ "$PURGE" -eq 0 ]; then
+    # --yes must not silently remove nvm unless --purge-nvm was passed
+    # (including when --purge is also set for nody-greeter / WelcomeXP).
+    if [ "$ASSUME_YES" -eq 1 ] && [ "$PURGE_NVM" -eq 0 ]; then
       info "Leaving nvm at $(nvm_dir) in place (pass --purge-nvm to remove the copy this script installed)"
     elif confirm "Also remove nvm at $(nvm_dir)? This script installed it for ${TARGET_USER}." n; then
       PURGE_NVM=1
@@ -2642,6 +2852,7 @@ parse_args() {
       -y|--yes) ASSUME_YES=1 ;;
       --build|build) DO_BUILD=1 ;;
       --purge) PURGE=1 ;;
+      --purge-lightdm) PURGE_LIGHTDM=1 ;;
       --purge-nvm) PURGE_NVM=1 ;;
       --fast-stop) DO_FAST_STOP=1 ;;
       --session)
@@ -2661,6 +2872,17 @@ parse_args "$@"
 
 if [ "$DO_FAST_STOP" -eq 1 ] && [ "$DO_REVERT" -eq 1 ]; then
   die "--fast-stop cannot be combined with --revert"
+fi
+if [ "$PURGE" -eq 1 ] && [ "$DO_REVERT" -eq 0 ]; then
+  die "--purge can only be used with --revert"
+fi
+if [ "$PURGE_LIGHTDM" -eq 1 ] && [ "$DO_REVERT" -eq 0 ]; then
+  die "--purge-lightdm can only be used with --revert"
+fi
+if [ "$PURGE_LIGHTDM" -eq 1 ] && [ "$PURGE" -eq 0 ]; then
+  # Removing LightDM only makes sense together with the XP login software purge,
+  # after GDM has been enabled and LightDM has been disabled.
+  PURGE=1
 fi
 
 if [ "$DRY_RUN" -eq 1 ] && [ "$DO_INSTALL" -eq 0 ] && [ "$DO_REVERT" -eq 0 ] && [ "$DO_VERIFY" -eq 0 ] && [ "$DO_BUILD" -eq 0 ] && [ "$DO_SESSION" -eq 0 ] && [ "$DO_FAST_STOP" -eq 0 ]; then

@@ -6,7 +6,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.16.0"
+VERSION="1.17.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -73,6 +73,10 @@ BUNDLED_WALLPAPER_REL="assets/wallpapers/xp-ubuntu-hills.jpg"
 XP_DESKTOP_COLOR="#3A6EA5"
 ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
 PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
+LIGHTDM_MANIFEST_NAME="lightdm-installed-by-script.txt"
+LIGHTDM_PREEXISTING_NAME="lightdm-already-present"
+LIGHTDM_MANIFEST="${BACKUP_ROOT}/${LIGHTDM_MANIFEST_NAME}"
+LIGHTDM_PREEXISTING="${BACKUP_ROOT}/${LIGHTDM_PREEXISTING_NAME}"
 RPM_SNAPSHOT="${BACKUP_ROOT}/rpm-before-install.txt"
 LAYOUT_BIN="${HOME}/.local/bin/xfce-apply-display-layout"
 LAYOUT_DESKTOP="${HOME}/.config/autostart/xfce-apply-display-layout.desktop"
@@ -116,6 +120,7 @@ RESET_DOCK=0
 VERIFY_ONLY=0
 DRY_RUN=0
 PURGE_PACKAGES=0
+PURGE_XP_LOGIN=0
 ASSUME_YES=0
 INSTALL_START=""
 FAILS=0
@@ -130,6 +135,8 @@ DO_STEP_XP_LOGIN=0
 DO_STEP_PURGE=0
 DO_STEP_LOGIN_REVERT=0
 DO_STEP_PURGE_NVM=0
+DO_STEP_PURGE_XP_LOGIN=0
+DO_STEP_PURGE_LIGHTDM=0
 SKIP_XP_LOGIN_PROMPTS=0
 
 # Package lists, PKG_MGR, GDM_UNIT, and GNOME_DESKTOP are set by init_distro.
@@ -165,9 +172,13 @@ Usage:
                                 are not inside XFCE)
   ${SCRIPT_NAME} --remove       Revert everything this script added.
                                 Asks whether to also remove packages this
-                                script installed (default No). --yes does
-                                not purge packages unless you also pass
-                                --purge-packages
+                                script installed (default No). If the XP
+                                login was installed, after reverting to
+                                GDM it also asks whether to remove the XP
+                                login software (default No). --yes does
+                                not purge packages or XP login software
+                                unless you also pass --purge-packages or
+                                --purge-xp-login
   ${SCRIPT_NAME} --uninstall    Same as --remove
   ${SCRIPT_NAME} --remove --dry-run
                                 Print what --remove would do, change nothing
@@ -175,6 +186,12 @@ Usage:
                                 Also sudo remove packages this script
                                 installed (never pre-existing packages).
                                 Skips the package-removal prompt (already yes)
+  ${SCRIPT_NAME} --remove --purge-xp-login
+                                After reverting the XP login to GDM, also
+                                remove nody-greeter, the WelcomeXP theme,
+                                and LightDM if this script installed it
+                                (never a pre-existing LightDM; never GDM).
+                                Skips the XP-login-software prompt (already yes)
   ${SCRIPT_NAME} --reset-dock   On install, rebuild Plank pins from GNOME
                                 favorite-apps (default: keep an existing dock)
   ${SCRIPT_NAME} --xp-login     Optional: install the WelcomeXP LightDM login
@@ -197,8 +214,9 @@ Usage:
 Install and remove ask y/N before each step, print a short summary, then
 ask Proceed? [y/N]. Destructive actions (remove, package purge, and XP
 login revert) default to No if you just press Enter. --yes answers yes to
-those, including Proceed, except the optional package-removal prompt on
---remove: packages are kept unless you also pass --purge-packages. The
+those, including Proceed, except the optional package-removal and
+XP-login-software prompts on --remove: packages and the XP login software
+are kept unless you also pass --purge-packages or --purge-xp-login. The
 optional XP Welcome login screen is installed only when you pass --xp-login
 (and confirm, or also pass --yes).
 
@@ -2636,10 +2654,13 @@ cmd_xp_login() {
     log "Optional WelcomeXP login screen (LightDM + nody-greeter). The running display manager is not restarted."
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
+    record_lightdm_origin
     run_xp_login_script --yes --install
     return $?
   fi
+  record_lightdm_origin
   run_xp_login_script --yes --install
+  record_lightdm_origin
   mkdir -p "${BACKUP_ROOT}"
   printf '%s\n' "$(timestamp_now)" > "${XP_LOGIN_MARKER}"
   log "WelcomeXP install finished. Reboot when you are ready to use it."
@@ -2726,12 +2747,21 @@ remove_xp_login_if_installed() {
     return 0
   fi
   local -a args=(--yes --revert)
+  if [[ "${DO_STEP_PURGE_XP_LOGIN:-0}" -eq 1 ]]; then
+    args+=(--purge)
+    if [[ "${DO_STEP_PURGE_LIGHTDM:-0}" -eq 1 ]]; then
+      args+=(--purge-lightdm)
+    fi
+  fi
   if [[ "${DO_STEP_PURGE_NVM:-0}" -eq 1 ]]; then
     args+=(--purge-nvm)
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '  [dry-run] sudo %s %s   (restore GDM; does not restart the running DM)\n' "${XP_LOGIN_SCRIPT}" "${args[*]}"
     printf '  [dry-run] delete %s\n' "${XP_LOGIN_MARKER}"
+    if [[ -x "${XP_LOGIN_SCRIPT}" || -f "${XP_LOGIN_SCRIPT}" ]]; then
+      bash "${XP_LOGIN_SCRIPT}" --dry-run "${args[@]}" || true
+    fi
     return 0
   fi
   log "WelcomeXP login was installed; reverting to GDM"
@@ -3380,6 +3410,137 @@ offer_remove_script_packages() {
   confirm "Also remove these packages with sudo ${PKG_MGR} remove?" n
 }
 
+# Search the same places setup-xp-login.sh writes the LightDM origin record.
+lightdm_record_search_dirs() {
+  local home_dir
+  printf '%s\n' "${BACKUP_ROOT}" "${CACHE_DIR}" \
+    "${HOME}/.cache/xfce-xp-luna-setup" \
+    "${HOME}/.config/xfce4/xp-luna-setup-backup" \
+    "${HOME}/.cache/xfce-xp-luna-setup/welcomexp-login/backup" \
+    "${HOME}/welcomexp-login/backup"
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != root ]]; then
+    home_dir="$(getent passwd "${SUDO_USER}" | cut -d: -f6)"
+    if [[ -n "${home_dir}" ]]; then
+      printf '%s\n' \
+        "${home_dir}/.cache/xfce-xp-luna-setup" \
+        "${home_dir}/.config/xfce4/xp-luna-setup-backup" \
+        "${home_dir}/.cache/xfce-xp-luna-setup/welcomexp-login/backup" \
+        "${home_dir}/welcomexp-login/backup"
+    fi
+  fi
+  printf '%s\n' \
+    /root/.cache/xfce-xp-luna-setup \
+    /root/.config/xfce4/xp-luna-setup-backup \
+    /root/.cache/xfce-xp-luna-setup/welcomexp-login/backup \
+    /root/welcomexp-login/backup
+}
+
+# script | preexisting | unknown
+lightdm_record_status() {
+  local dir
+  while IFS= read -r dir; do
+    [[ -n "${dir}" ]] || continue
+    if [[ -e "${dir}/${LIGHTDM_MANIFEST_NAME}" ]]; then
+      printf '%s\n' script
+      return 0
+    fi
+  done < <(lightdm_record_search_dirs | awk 'NF && !seen[$0]++')
+  while IFS= read -r dir; do
+    [[ -n "${dir}" ]] || continue
+    if [[ -e "${dir}/${LIGHTDM_PREEXISTING_NAME}" ]]; then
+      printf '%s\n' preexisting
+      return 0
+    fi
+  done < <(lightdm_record_search_dirs | awk 'NF && !seen[$0]++')
+  printf '%s\n' unknown
+}
+
+write_lightdm_record() {
+  local kind="$1" dir dest
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '%s\n' "Would record LightDM as ${kind} at install time."
+    return 0
+  fi
+  for dir in "${CACHE_DIR}" "${BACKUP_ROOT}"; do
+    mkdir -p "${dir}"
+    if [[ "${kind}" == script ]]; then
+      dest="${dir}/${LIGHTDM_MANIFEST_NAME}"
+      cat > "${dest}" <<EOF
+# LightDM was not already installed when the XP login script first ran.
+# Used by --remove (XP login software prompt or --purge-xp-login).
+# Never add a pre-existing LightDM. Never remove GDM.
+lightdm
+EOF
+    else
+      dest="${dir}/${LIGHTDM_PREEXISTING_NAME}"
+      printf '%s\n' "# LightDM was already installed when the XP login script first ran. Do not remove it." > "${dest}"
+    fi
+  done
+  log "Recorded LightDM as ${kind} at install time"
+}
+
+# Call before running the XP login installer so a pre-existing LightDM is
+# recorded first. After install, call again to record a newly installed LightDM.
+record_lightdm_origin() {
+  local status
+  if [[ -z "${LIGHTDM_WAS_INSTALLED:-}" ]]; then
+    if pkg_installed lightdm; then
+      LIGHTDM_WAS_INSTALLED=1
+    else
+      LIGHTDM_WAS_INSTALLED=0
+    fi
+  fi
+  status="$(lightdm_record_status)"
+  if [[ "${status}" != unknown ]]; then
+    return 0
+  fi
+  if [[ "${LIGHTDM_WAS_INSTALLED}" -eq 1 ]]; then
+    write_lightdm_record preexisting
+  elif pkg_installed lightdm; then
+    write_lightdm_record script
+  fi
+}
+
+# After a GDM revert is chosen, list the XP login software and ask y/N (default No)
+# whether to also remove it. --purge-xp-login skips the prompt (already yes).
+# --yes without --purge-xp-login keeps the software (do not purge silently).
+offer_remove_xp_login_software() {
+  local status
+  status="$(lightdm_record_status)"
+  printf '%s\n' ''
+  printf '%s\n' "These XP login components would be removed (GDM is never removed):"
+  printf '%s\n' "  nody-greeter (including /opt/nody-greeter and /usr/bin/nody-greeter)"
+  printf '%s\n' "  WelcomeXP theme (/usr/share/web-greeter/themes/WelcomeXP)"
+  DO_STEP_PURGE_LIGHTDM=0
+  case "${status}" in
+    script)
+      printf '%s\n' "  LightDM (package lightdm; recorded as installed by the XP login script)"
+      DO_STEP_PURGE_LIGHTDM=1
+      ;;
+    preexisting)
+      printf '%s\n' "LightDM will be left installed (it was already present when the XP login was installed)."
+      ;;
+    *)
+      printf '%s\n' "  LightDM (package lightdm). There is no install-time record for this system; LightDM was added for the XP Welcome login, but it may have already been present. It will be removed only if you confirm here. GDM is never removed."
+      DO_STEP_PURGE_LIGHTDM=1
+      ;;
+  esac
+  if [[ "${PURGE_XP_LOGIN}" -eq 1 ]]; then
+    printf '%s\n' "Will remove the XP login software listed above because you passed --purge-xp-login."
+    return 0
+  fi
+  if [[ "${ASSUME_YES}" -eq 1 ]]; then
+    printf '%s\n' "Also remove this XP login software? [y/N] n  (--yes keeps the XP login software unless you also pass --purge-xp-login)"
+    DO_STEP_PURGE_LIGHTDM=0
+    return 1
+  fi
+  if confirm "Also remove this XP login software?" n; then
+    return 0
+  fi
+  DO_STEP_PURGE_LIGHTDM=0
+  return 1
+}
+
 purge_script_packages() {
   local -a pkgs=() safe=() p
   if [[ ! -s "${PKG_MANIFEST}" ]]; then
@@ -3562,12 +3723,28 @@ cmd_remove() {
     xp_login_warning
     if confirm "Also revert the XP Welcome login screen to GDM? (does not restart the running display manager)" n; then
       DO_STEP_LOGIN_REVERT=1
-      plan+=("Revert the XP Welcome login screen to GDM (next boot) and remove this script's 5s session stop-timeout drop-in if present")
+      plan+=("Enable GDM and disable LightDM first (so the next boot still has a login), then revert the XP Welcome login screen to GDM and remove this script's 5s session stop-timeout drop-in if present")
+      if offer_remove_xp_login_software; then
+        DO_STEP_PURGE_XP_LOGIN=1
+        PURGE_XP_LOGIN=1
+        plan+=("Remove nody-greeter and the WelcomeXP theme after GDM is enabled")
+        if [[ "${DO_STEP_PURGE_LIGHTDM}" -eq 1 ]]; then
+          plan+=("Remove the lightdm package after GDM is enabled and LightDM is disabled (GDM is never removed)")
+        fi
+      else
+        DO_STEP_PURGE_XP_LOGIN=0
+        DO_STEP_PURGE_LIGHTDM=0
+      fi
       if xp_login_nvm_marker_present; then
         if confirm "Also remove the nvm copy this script installed?" n; then
           DO_STEP_PURGE_NVM=1
           plan+=("Remove nvm if this script installed it")
         fi
+      fi
+    else
+      if [[ "${PURGE_XP_LOGIN}" -eq 1 ]]; then
+        printf '%s
+' "--purge-xp-login was passed, but you declined reverting to GDM, so the XP login software will be left installed."
       fi
     fi
   fi
@@ -4303,6 +4480,7 @@ else
       --dry-run)        DRY_RUN=1; shift ;;
       -y|--yes)         ASSUME_YES=1; shift ;;
       --purge-packages) PURGE_PACKAGES=1; shift ;;
+      --purge-xp-login) PURGE_XP_LOGIN=1; shift ;;
       --reset-dock)     RESET_DOCK=1; shift ;;
       --xp-login)       DO_XP_LOGIN=1; shift ;;
       --xp-login-revert) DO_XP_LOGIN_REVERT=1; shift ;;
@@ -4326,6 +4504,9 @@ if [[ "${DRY_RUN}" -eq 1 && "${DO_INSTALL}" -eq 0 && "${DO_UNINSTALL}" -eq 0 && 
 fi
 if [[ "${PURGE_PACKAGES}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
   die "--purge-packages can only be used with --remove"
+fi
+if [[ "${PURGE_XP_LOGIN}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
+  die "--purge-xp-login can only be used with --remove"
 fi
 
 actions=0
