@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# xfce-xp-luna-automated-setup — idempotent Fedora or Ubuntu/Debian installer
+# linux-XP-automatic-script — idempotent Fedora or Ubuntu/Debian installer
+# Repository: https://github.com/JeffTheTroubleshooter/linux-XP-automatic-script
 # for an XFCE session that uses the B00merang Windows XP Luna theme, a
 # XP-style bottom taskbar with a Whisker Start button, and Plank. Does not change GNOME settings.
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
@@ -4259,7 +4260,7 @@ show_menu() {
   local choice
   printf '%s\n' \
     '' \
-    "xfce-xp-luna-automated-setup ${VERSION}" \
+    "linux-XP-automatic-script ${VERSION}" \
     'Does not change GNOME settings.' \
     '' \
     '  1) Install' \
