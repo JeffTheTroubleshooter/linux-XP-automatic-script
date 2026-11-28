@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.11.0"
+VERSION="1.12.0"
 SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 TARGET_USER="${SUDO_USER:-${USER:-}}"
@@ -2219,7 +2219,20 @@ GNOME is still installed (${GNOME_DESKTOP}). To use it once:
 then reboot or log in. Switch back with:
   sudo ${SCRIPT_PATH} --session xfce
 After you log into a session, LightDM/AccountsService remembers that last session.
+
+This script only installs the WelcomeXP *login* screen. It does not install the
+Luna GTK theme, XP icons, wallpaper, bottom taskbar, or Plank dock.
 EOF
+  local theme_dir=""
+  theme_dir="$(user_home)/.themes/Windows XP Luna"
+  if [ -d "${theme_dir}" ] || [ -d "/usr/share/themes/Windows XP Luna" ]; then
+    info "The Luna desktop theme is already present. If XFCE still looks unthemed, log out and back in (or re-run: sudo $(dirname "$SCRIPT_PATH")/install.sh --yes)."
+  else
+    warn "The desktop is still the default XFCE look until you install the theme pack.
+  From this folder run:
+    sudo $(dirname "$SCRIPT_PATH")/install.sh --yes
+  then log out of XFCE and log back in (or reboot) so the one-shot autostart can apply the theme."
+  fi
 }
 
 do_revert() {

@@ -1,6 +1,6 @@
 # xfce-xp-luna-automated-setup
 
-Idempotent installer for **Fedora** and **Ubuntu/Debian** that gives an XFCE session the B00merang **Windows XP Luna** look, a GNOME-like thin top panel, a always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
+Idempotent installer for **Fedora** and **Ubuntu/Debian** that gives an XFCE session the B00merang **Windows XP Luna** look, an XP-style bottom taskbar with a Whisker Start button, an always-visible Plank dock, and classic XP yellow folder icons in Thunar (and on the Thunar/Files launcher).
 
 An optional extra step can replace GDM with a Windows XP Welcome login screen (WelcomeXP + nody-greeter + LightDM). That step is **not** part of plain `--install`.
 
@@ -11,14 +11,14 @@ The desktop install does **not** change GNOME settings. `sudo` is used for packa
 - Checks required tools first. For each missing tool it prints the tool name, the exact package for the detected distro, and why it is needed, then one copy-paste install command (`sudo dnf install -y ...` on Fedora, `sudo apt update && sudo apt install -y ...` on Ubuntu) and a y/N prompt to run it.
 - Installs the required packages (unless you pass `--skip-packages`). See [Required packages](#required-packages).
 - Records a manifest of packages that were **not** already installed, so `--remove --purge-packages` can undo only those.
-- Downloads B00merang Windows XP theme and icon packs (release 3.1) into `~/.themes` and `~/.icons`.
+- Downloads B00merang Windows XP theme and icon packs (release 3.1) into `~/.themes` and `~/.icons` (owned by the target user) and, when run with sudo, also into `/usr/share/themes` and `/usr/share/icons` so the system can load them.
 - Adds a small `Windows-XP-Jeff` icon theme (inherits `Windows-XP-3.1`) that maps `folder`, `inode-directory`, `folder-open`, `user-home`, `user-desktop`, and related places icons to the XP yellow folder at every common size (the upstream 48px folder icons are missing, which is why Thunar otherwise falls back to the default icon).
 - Points `~/.local/share/applications/thunar.desktop` (and the Plank Files/Thunar pin) at that XP folder icon.
-- Sets the XFCE GTK and xfwm theme to `Windows XP Luna` and the icon theme to `Windows-XP-Jeff`.
-- Builds one thin top panel: Whisker Menu, expanding separators with a centered clock (`Wed Nov 25 4:14:05 AM` style), system tray, volume, power, and notifications. Plugin names are the `.desktop` basenames in `/usr/share/xfce4/panel/plugins/` — not the `X-XFCE-Module` field.
-- Pins Plank from `gsettings get org.gnome.shell favorite-apps` on first install (generic; no hardcoded app list). Nautilus/Files is mapped to Thunar when Thunar is present. Later runs keep an existing dock unless you pass `--reset-dock`. Autostart is `OnlyShowIn=XFCE;`.
+- Sets the XFCE GTK and xfwm theme to `Windows XP Luna` and the icon theme to `Windows-XP-Jeff`. If xfconfd is running, `xfconf-query` is run as the target user with that user's session bus. If not (typical when you install from a TTY with sudo), the script writes `~/.config/xfce4/xfconf/xfce-perchannel-xml/{xsettings,xfwm4,xfce4-desktop,xfce4-panel}.xml`, a copy under `/etc/xdg` (and `/etc/xdg/xdg-xubuntu` when that exists) as a default fallback, and a one-shot autostart (`~/.config/autostart/xfce-xp-luna-apply.desktop`) that applies the theme on the first XFCE login. A simple XP-style landscape wallpaper is installed to `/usr/share/backgrounds/xfce-xp-luna/` (or `~/.local/share/backgrounds`) and selected in `xfce4-desktop`. Running only `setup-xp-login.sh` does **not** install this desktop theme — use `sudo ./install.sh --yes` and then log out and back in.
+- Builds one XP-style **bottom** taskbar: Whisker Menu (Start), a window list, system tray, volume, power, notifications, and a clock, and removes the default top panel. Plugin names are the `.desktop` basenames in `/usr/share/xfce4/panel/plugins/` — not the `X-XFCE-Module` field. The layout is written as xfconf XML before the next login, so it does not depend on a live `xfconfd` at install time.
+- Pins Plank from `gsettings get org.gnome.shell favorite-apps` on first install (generic; no hardcoded app list). Nautilus/Files is mapped to Thunar when Thunar is present. Later runs keep an existing dock unless you pass `--reset-dock`. Autostart is `OnlyShowIn=XFCE;` and uses a wrapper that will not start a second Plank if one is already running. Extra Plank autostart entries (for example a system file with a different desktop-id) are disabled, and duplicate launcher files are removed on rerun.
 - Copies display layout from `~/.config/monitors.xml` when possible (best effort; connector names can differ between GNOME and X11).
-- Installs a login-time helper (`~/.local/bin/xfce-apply-display-layout` plus an XFCE autostart entry) that re-applies the saved layout by EDID and keeps the top panel on the primary monitor. The layout is derived at install time from the user's XFCE displays profile (matched to live EDID) or from `~/.config/monitors.xml` — it is not hard-coded to a particular machine.
+- Installs a login-time helper (`~/.local/bin/xfce-apply-display-layout` plus an XFCE autostart entry) that re-applies the saved layout by EDID and keeps the panel on the primary monitor. The layout is derived at install time from the user's XFCE displays profile (matched to live EDID) or from `~/.config/monitors.xml` — it is not hard-coded to a particular machine.
 - Backs up the current XFCE config before changing it. The first backup is kept as `original` so **Remove** can restore how things were before the script ran.
 
 ## One-command usage
@@ -93,7 +93,7 @@ Packages the installer installs (when you do not pass `--skip-packages`):
 | --- | --- |
 | `@xfce-desktop-environment` | XFCE desktop (panel, window manager, Thunar, xfconf, and the rest of the session) |
 | `plank` | Bottom dock |
-| `xfce4-whiskermenu-plugin` | Start/Activities-style menu on the top panel |
+| `xfce4-whiskermenu-plugin` | Start/Activities-style menu on the bottom XP taskbar |
 | `xfce4-pulseaudio-plugin` | Volume plugin (`pulseaudio` is the panel `.desktop` basename) |
 | `xfce4-power-manager` | Power plugin and daemon |
 | `xfce4-notifyd` | Notification plugin and daemon |
@@ -112,7 +112,7 @@ Packages the installer installs (when you do not pass `--skip-packages`):
 | --- | --- |
 | `xfce4`, `xfce4-goodies` | XFCE desktop (panel, window manager, Thunar, and the rest of the session) |
 | `plank` | Bottom dock |
-| `xfce4-whiskermenu-plugin` | Start/Activities-style menu on the top panel |
+| `xfce4-whiskermenu-plugin` | Start/Activities-style menu on the bottom XP taskbar |
 | `xfce4-pulseaudio-plugin` | Volume plugin (`pulseaudio` is the panel `.desktop` basename) |
 | `xfce4-power-manager` | Power plugin and daemon |
 | `xfce4-notifyd` | Notification plugin and daemon |
@@ -174,7 +174,7 @@ The table prints a PASS/FAIL (or SKIP/WARN) line for each of these and exits non
 - Thunar launcher uses the XP folder icon
 - No `coredumpctl` entries for `xfce4-panel`, `xfwm4`, `plank`, or `xfdesktop` since install start
 - The panel is set to `output-name=Primary` and a primary xrandr output exists (WARN in a VM if no output is marked primary)
-- The top panel is on the primary monitor (WARN in a VM if there is no primary output)
+- The bottom taskbar is on the primary monitor (WARN in a VM if there is no primary output)
 - **Warning only (never a fail, never changes firmware):** if `efibootmgr` is present, the first `BootOrder` entry should be a UEFI Fedora (or Ubuntu/Debian) entry, not a legacy BBS device. If it is not, the script prints a suggested `sudo efibootmgr -o ...` command and does not run it.
 - If the WelcomeXP login screen is installed, `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` exists, is marked as managed by this project, and sets `TimeoutStopSec=5s`
 

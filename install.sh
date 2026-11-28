@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # xfce-xp-luna-automated-setup — idempotent Fedora or Ubuntu/Debian installer
 # for an XFCE session that uses the B00merang Windows XP Luna theme, a
-# GNOME-like top panel, and Plank. Does not change GNOME settings.
+# XP-style bottom taskbar with a Whisker Start button, and Plank. Does not change GNOME settings.
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.13.0"
+VERSION="1.14.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -53,6 +53,17 @@ LATEST_LINK="${BACKUP_ROOT}/latest"
 OVERRIDE_THEME="${HOME}/.local/share/icons/${ICON_OVERRIDE}"
 THUNAR_DESKTOP_USER="${HOME}/.local/share/applications/thunar.desktop"
 PLANK_AUTOSTART="${HOME}/.config/autostart/plank.desktop"
+SYS_THEME_ROOT="/usr/share/themes"
+SYS_ICON_ROOT="/usr/share/icons"
+SYS_WALL_ROOT="/usr/share/backgrounds/xfce-xp-luna"
+SYS_XFCONF_ROOT="/etc/xdg/xfce4/xfconf/xfce-perchannel-xml"
+XUBUNTU_XFCONF_ROOT="/etc/xdg/xdg-xubuntu/xfce4/xfconf/xfce-perchannel-xml"
+APPLY_BIN="${HOME}/.local/bin/xfce-xp-luna-apply"
+APPLY_DESKTOP="${HOME}/.config/autostart/xfce-xp-luna-apply.desktop"
+APPLY_STAMP="${BACKUP_ROOT}/theme-applied"
+# p=8 is the usual XFCE value for a bottom (south) horizontal panel; p=6 is the top panel.
+PANEL_POSITION="p=8;x=0;y=0"
+XP_DESKTOP_COLOR="#3A6EA5"
 ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
 PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
 RPM_SNAPSHOT="${BACKUP_ROOT}/rpm-before-install.txt"
@@ -995,7 +1006,7 @@ tool_why() {
     apt-get|apt) echo "install required Ubuntu/Debian packages" ;;
     sudo) echo "run the package manager" ;;
     plank) echo "the bottom Windows XP-style dock" ;;
-    xfce4-panel) echo "the top panel" ;;
+    xfce4-panel) echo "the XP bottom taskbar" ;;
     pactl) echo "confirm PulseAudio is reachable for the volume plugin" ;;
     coredumpctl) echo "check for panel or Plank crash dumps" ;;
     xprop) echo "confirm the panel is on the primary monitor" ;;
@@ -1277,6 +1288,13 @@ install_themes() {
   rm -rf "${HOME}/.icons/${ICON_BASE}" "${HOME}/.local/share/icons/${ICON_BASE}"
   cp -a "${src_icons}" "${HOME}/.icons/${ICON_BASE}"
   cp -a "${src_icons}" "${HOME}/.local/share/icons/${ICON_BASE}"
+  if can_write_system; then
+    log "Installing ${THEME_GTK} and ${ICON_BASE} into ${SYS_THEME_ROOT} and ${SYS_ICON_ROOT} so the system can load them"
+    install_tree "${src_theme}" "${SYS_THEME_ROOT}/${THEME_GTK}"
+    install_tree "${src_icons}" "${SYS_ICON_ROOT}/${ICON_BASE}"
+  else
+    warn "Not root; theme and icons were installed only under ${HOME}. Re-run with sudo to also install them in /usr/share."
+  fi
 }
 
 # Scale PNG with GdkPixbuf (always present with XFCE/GTK), then PIL, then ImageMagick.
@@ -1399,6 +1417,11 @@ EOF
   gtk-update-icon-cache -f -t "${OVERRIDE_THEME}" >"${CACHE_DIR}/iconcache.log" 2>&1 || true
   rm -rf "${HOME}/.icons/${ICON_OVERRIDE}"
   cp -a "${OVERRIDE_THEME}" "${HOME}/.icons/${ICON_OVERRIDE}"
+  if can_write_system; then
+    install_tree "${OVERRIDE_THEME}" "${SYS_ICON_ROOT}/${ICON_OVERRIDE}"
+    gtk-update-icon-cache -f -t "${SYS_ICON_ROOT}/${ICON_OVERRIDE}" >/dev/null 2>&1 || true
+    gtk-update-icon-cache -f -t "${SYS_ICON_ROOT}/${ICON_BASE}" >/dev/null 2>&1 || true
+  fi
 }
 
 install_thunar_launcher() {
@@ -1444,79 +1467,604 @@ EOF
 
 # --------------- xfconf theme / panel / displays ---------------
 
-apply_appearance() {
-  xfconf_ok || { warn "xfconfd not running; appearance will apply on next XFCE login"; return 0; }
-  xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "${THEME_GTK}"
-  xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s "${ICON_OVERRIDE}"
-  if [[ -d "${HOME}/.themes/${THEME_GTK}/xfwm4" ]]; then
-    xfconf-query -c xfwm4 -p /general/theme -n -t string -s "${THEME_GTK}"
+xfconf_as_target() {
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    run_as_target xfconf-query "$@"
+  else
+    xfconf-query "$@"
   fi
 }
 
-xfconf_set_uint() { xfconf-query -c "$1" -p "$2" -n -t uint -s "$3"; }
-xfconf_set_bool() { xfconf-query -c "$1" -p "$2" -n -t bool -s "$3"; }
-xfconf_set_str()  { xfconf-query -c "$1" -p "$2" -n -t string -s "$3"; }
+gsettings_as_target() {
+  if [[ "$(id -u)" -eq 0 && "${TARGET_USER}" != root ]]; then
+    run_as_target gsettings "$@"
+  else
+    gsettings "$@"
+  fi
+}
+
+can_write_system() {
+  [[ "$(id -u)" -eq 0 ]]
+}
+
+install_tree() {
+  local src="$1" dest="$2"
+  rm -rf "${dest}"
+  mkdir -p "$(dirname "${dest}")"
+  cp -a "${src}" "${dest}"
+}
+
+# Write a simple sky-and-hill landscape (not Microsoft's Bliss photograph).
+generate_xp_wallpaper() {
+  local dest="$1"
+  mkdir -p "$(dirname "${dest}")"
+  python3 - "${dest}" <<'PY'
+import struct, zlib, sys
+from pathlib import Path
+dest = Path(sys.argv[1])
+w, h = 1280, 800
+
+def px(x, y):
+    # sky gradient (classic XP blues) and a simple green hill
+    t = y / (h - 1)
+    if t < 0.55:
+        u = t / 0.55
+        r = int(90 + (180 - 90) * u)
+        g = int(150 + (210 - 150) * u)
+        b = int(230 + (255 - 230) * u)
+        # sun
+        cx, cy, rad = int(w * 0.72), int(h * 0.22), 70
+        d2 = (x - cx) ** 2 + (y - cy) ** 2
+        if d2 <= rad * rad:
+            k = 1 - (d2 ** 0.5) / rad
+            r = min(255, int(r + (255 - r) * k))
+            g = min(255, int(g + (236 - g) * k))
+            b = min(255, int(b + (80 - b) * 0.4 * k))
+        return r, g, b
+    # hill
+    hill = int(h * 0.55 + 70 * (1 - ((x / w) - 0.45) ** 2) + 18 * (1 - ((x / w) - 0.8) ** 2))
+    if y >= hill:
+        u = (y - hill) / max(1, h - hill)
+        r = int(58 + 40 * u)
+        g = int(130 - 20 * u)
+        b = int(45 + 10 * u)
+        return r, g, b
+    t2 = 0.55
+    u = 1
+    return 180, 210, 255
+
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+raw = bytearray()
+for y in range(h):
+    raw.append(0)
+    for x in range(w):
+        raw.extend(px(x, y))
+png = b"\x89PNG\r\n\x1a\n"
+png += chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+png += chunk(b"IEND", b"")
+dest.write_bytes(png)
+PY
+}
+
+install_wallpaper() {
+  local dest_sys="${SYS_WALL_ROOT}/xp-landscape.png"
+  local dest_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"
+  local dest=""
+  if can_write_system; then
+    dest="${dest_sys}"
+  else
+    dest="${dest_user}"
+  fi
+  if [[ ! -s "${dest}" ]]; then
+    log "Creating an XP-style landscape wallpaper at ${dest}"
+    generate_xp_wallpaper "${dest}"
+  fi
+  if can_write_system && [[ -s "${dest_sys}" ]]; then
+    mkdir -p "$(dirname "${dest_user}")"
+    cp -a "${dest_sys}" "${dest_user}"
+    WALLPAPER_PATH="${dest_sys}"
+  else
+    WALLPAPER_PATH="${dest}"
+  fi
+  export WALLPAPER_PATH
+}
+
+cursor_theme_name() {
+  local d
+  for d in \
+    "${SYS_ICON_ROOT}/${ICON_BASE}" \
+    "${HOME}/.icons/${ICON_BASE}" \
+    "${HOME}/.local/share/icons/${ICON_BASE}" \
+    "${SYS_THEME_ROOT}/${THEME_GTK}" \
+    "${HOME}/.themes/${THEME_GTK}"
+  do
+    if [[ -d "${d}/cursors" ]]; then
+      if [[ "${d}" == *"${THEME_GTK}" ]]; then
+        printf '%s\n' "${THEME_GTK}"
+      else
+        printf '%s\n' "${ICON_BASE}"
+      fi
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_xfconf_xml() {
+  local dest="$1" channel="$2"
+  shift 2
+  mkdir -p "$(dirname "${dest}")"
+  python3 - "${dest}" "${channel}" "$@" <<'PY'
+import sys, xml.etree.ElementTree as ET
+from pathlib import Path
+
+dest = Path(sys.argv[1])
+channel = sys.argv[2]
+# remaining args: path|type|value  (type "array" uses comma-separated typ:val)
+updates = sys.argv[3:]
+
+def load():
+    if dest.exists():
+        try:
+            return ET.parse(dest)
+        except Exception:
+            pass
+    root = ET.Element("channel", name=channel, version="1.0")
+    return ET.ElementTree(root)
+
+def ensure(parent, name, typ="empty"):
+    for child in list(parent):
+        if child.tag == "property" and child.attrib.get("name") == name:
+            return child
+    node = ET.SubElement(parent, "property", name=name, type=typ)
+    return node
+
+def set_prop(root, path, typ, value):
+    parts = [p for p in path.strip("/").split("/") if p]
+    node = root
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        node = ensure(node, part, typ if last else node.attrib.get("type", "empty") if False else "empty")
+        if last:
+            node.attrib["type"] = typ
+            if typ == "array":
+                for v in list(node):
+                    if v.tag == "value":
+                        node.remove(v)
+                # value is typ:val,typ:val
+                for item in value.split(",") if value else []:
+                    if ":" not in item:
+                        continue
+                    t, val = item.split(":", 1)
+                    ET.SubElement(node, "value", type=t, value=val)
+            else:
+                node.attrib["value"] = value
+
+tree = load()
+root = tree.getroot()
+# drop every other root attr mess; keep name/version
+root.attrib["name"] = channel
+root.attrib.setdefault("version", "1.0")
+for item in updates:
+    path, typ, value = item.split("|", 2)
+    set_prop(root, path, typ, value)
+# comment marker
+# ElementTree comment support
+if not dest.exists() or "xfce-xp-luna-automated-setup" not in dest.read_text(errors="ignore"):
+    pass
+tree.write(dest, encoding="UTF-8", xml_declaration=True)
+# prepend a comment by rewriting text
+text = dest.read_text()
+if "xfce-xp-luna-automated-setup" not in text:
+    if text.startswith("<?xml"):
+        end = text.find("?>")
+        text = text[:end+2] + "\n<!-- Managed by xfce-xp-luna-automated-setup -->" + text[end+2:]
+    else:
+        text = "<!-- Managed by xfce-xp-luna-automated-setup -->\n" + text
+    dest.write_text(text)
+PY
+}
+
+write_appearance_xml() {
+  local cursor="" xml
+  cursor="$(cursor_theme_name || true)"
+  local -a props=(
+    "/Net/ThemeName|string|${THEME_GTK}"
+    "/Net/IconThemeName|string|${ICON_OVERRIDE}"
+  )
+  if [[ -n "${cursor}" ]]; then
+    props+=("/Gtk/CursorThemeName|string|${cursor}")
+  fi
+  xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
+  write_xfconf_xml "${xml}" xsettings "${props[@]}"
+  xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+  write_xfconf_xml "${xml}" xfwm4 "/general/theme|string|${THEME_GTK}"
+  xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  local wp="${WALLPAPER_PATH:-}"
+  local -a desk=(
+    "/backdrop/screen0/monitor0/workspace0/color-style|int|0"
+    "/backdrop/screen0/monitor0/workspace0/image-style|int|5"
+    "/backdrop/screen0/monitor0/color-style|int|0"
+    "/backdrop/screen0/monitor0/image-style|int|5"
+  )
+  if [[ -n "${wp}" ]]; then
+    desk+=(
+      "/backdrop/screen0/monitor0/workspace0/last-image|string|${wp}"
+      "/backdrop/screen0/monitor0/last-image|string|${wp}"
+    )
+  fi
+  write_xfconf_xml "${xml}" xfce4-desktop "${desk[@]}"
+}
+
+write_panel_xml() {
+  local xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
+  local tasklist=""
+  tasklist="$(valid_plugin_name tasklist || true)"
+  python3 - "${xml}" "${PANEL_POSITION}" "${CLOCK_FMT}" "${CLOCK_FONT}" "${CLOCK_TOOLTIP}" "${tasklist}" <<'PY'
+import sys
+from pathlib import Path
+dest, position, clock_fmt, clock_font, clock_tip, tasklist = sys.argv[1:7]
+# plugin ids: 1 whiskermenu, 2 sep, [3 tasklist], then tray block, clock last
+ids = [1, 2]
+plugins = {1: "whiskermenu", 2: "separator"}
+if tasklist:
+    ids.append(3)
+    plugins[3] = tasklist
+# remaining
+next_id = 4 if tasklist else 3
+order = ["separator", "systray", "pulseaudio", "power-manager-plugin", "notification-plugin", "clock"]
+for name in order:
+    plugins[next_id] = name
+    ids.append(next_id)
+    next_id += 1
+
+def arr(tag_vals):
+    return "\n".join(f'        <value type="{t}" value="{v}"/>' for t, v in tag_vals)
+
+plugin_xml = []
+for i in ids:
+    name = plugins[i]
+    extra = ""
+    if name == "separator":
+        # the separator just after Start (id 2) is thin; the one after the tasklist expands
+        expand = "true" if (tasklist and i == 4) or (not tasklist and i == 3) else "false"
+        extra = f'''
+      <property name="expand" type="bool" value="{expand}"/>
+      <property name="style" type="uint" value="0"/>'''
+    elif name == "clock":
+        extra = f'''
+      <property name="mode" type="uint" value="2"/>
+      <property name="digital-layout" type="uint" value="1"/>
+      <property name="digital-time-format" type="string" value="{clock_fmt}"/>
+      <property name="digital-time-font" type="string" value="{clock_font}"/>
+      <property name="tooltip-format" type="string" value="{clock_tip}"/>'''
+    elif name == "systray":
+        extra = '''
+      <property name="square-icons" type="bool" value="true"/>'''
+    elif name == tasklist and tasklist:
+        extra = '''
+      <property name="expand" type="bool" value="true"/>
+      <property name="show-handle" type="bool" value="false"/>
+      <property name="show-labels" type="bool" value="true"/>
+      <property name="include-all-workspaces" type="bool" value="false"/>'''
+    plugin_xml.append(
+        f'    <property name="plugin-{i}" type="string" value="{name}">{extra}\n    </property>'
+    )
+
+ids_xml = "\n".join(f'          <value type="int" value="{i}"/>' for i in ids)
+xml = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!-- Managed by xfce-xp-luna-automated-setup -->
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="{position}"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="size" type="uint" value="32"/>
+      <property name="icon-size" type="uint" value="16"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="output-name" type="string" value="Primary"/>
+      <property name="plugin-ids" type="array">
+{ids_xml}
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+{chr(10).join(plugin_xml)}
+  </property>
+</channel>
+'''
+Path(dest).parent.mkdir(parents=True, exist_ok=True)
+Path(dest).write_text(xml)
+print("panel plugins:", ",".join(str(i)+":"+plugins[i] for i in ids))
+PY
+}
+
+write_system_xfconf_fallback() {
+  can_write_system || return 0
+  local src dir dest
+  src="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
+  [[ -d "${src}" ]] || return 0
+  for dir in "${SYS_XFCONF_ROOT}" "${XUBUNTU_XFCONF_ROOT}"; do
+    [[ -d "$(dirname "${dir}")" ]] || continue
+    mkdir -p "${dir}"
+    for dest in xsettings.xml xfwm4.xml xfce4-desktop.xml xfce4-panel.xml; do
+      [[ -f "${src}/${dest}" ]] || continue
+      cp -a "${src}/${dest}" "${dir}/${dest}"
+    done
+    log "Wrote XFCE default fallback under ${dir}"
+  done
+}
+
+install_theme_apply_autostart() {
+  mkdir -p "$(dirname "${APPLY_BIN}")" "${HOME}/.config/autostart"
+  cat > "${APPLY_BIN}" <<EOF
+#!/usr/bin/env bash
+# One-shot / on-demand applier for the XP Luna theme, panel, wallpaper, and Plank.
+set -euo pipefail
+THEME_GTK=${THEME_GTK@Q}
+ICON_OVERRIDE=${ICON_OVERRIDE@Q}
+PANEL_POSITION=${PANEL_POSITION@Q}
+CLOCK_FMT=${CLOCK_FMT@Q}
+CLOCK_FONT=${CLOCK_FONT@Q}
+CLOCK_TOOLTIP=${CLOCK_TOOLTIP@Q}
+WALLPAPER_PATH=${WALLPAPER_PATH@Q}
+APPLY_DESKTOP=${APPLY_DESKTOP@Q}
+APPLY_STAMP=${APPLY_STAMP@Q}
+PLANK_AUTOSTART=${PLANK_AUTOSTART@Q}
+ONCE=0
+[[ "\${1:-}" == "--once" ]] && ONCE=1
+
+have() { command -v "\$1" >/dev/null 2>&1; }
+
+if have xfconf-query; then
+  xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s "\${THEME_GTK}" >/dev/null 2>&1 || true
+  xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s "\${ICON_OVERRIDE}" >/dev/null 2>&1 || true
+  xfconf-query -c xfwm4 -p /general/theme -n -t string -s "\${THEME_GTK}" >/dev/null 2>&1 || true
+  if [[ -n "\${WALLPAPER_PATH}" && -f "\${WALLPAPER_PATH}" ]]; then
+    while IFS= read -r p; do
+      [[ -n "\$p" ]] || continue
+      xfconf-query -c xfce4-desktop -p "\$p" -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true
+    done < <(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E 'last-image\$' || true)
+    # also the common default paths in case the channel was empty
+    xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/last-image -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true
+    xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/image-style -n -t int -s 5 >/dev/null 2>&1 || true
+  fi
+fi
+
+# Bottom XP taskbar: one panel, Whisker Start, no leftover default top panel.
+if have xfconf-query; then
+  xfconf-query -c xfce4-panel -p /panels --force-array -t int -s 1 >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/position -n -t string -s "\${PANEL_POSITION}" >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/length -n -t uint -s 100 >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s 32 >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -n -t uint -s 16 >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -n -t bool -s true >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/output-name -n -t string -s Primary >/dev/null 2>&1 || true
+  ids_args=()
+  if command -v python3 >/dev/null 2>&1 && [[ -f "\${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" ]]; then
+    while IFS= read -r n; do
+      [[ "\$n" =~ ^[0-9]+$ ]] || continue
+      ids_args+=(-t int -s "\$n")
+    done < <(python3 - "\${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+ids = []
+for panel in root.findall(".//property[@name='panel-1']"):
+    for arr in panel.findall("./property[@name='plugin-ids']"):
+        for v in arr.findall("value"):
+            if v.get("value"):
+                ids.append(v.get("value"))
+        break
+    break
+print("\n".join(ids))
+PY
+    )
+  fi
+  if (( \${#ids_args[@]} )); then
+    xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "\${ids_args[@]}" >/dev/null 2>&1 || true
+  else
+    xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array -t int -s 1 -t int -s 2 -t int -s 3 -t int -s 4 -t int -s 5 -t int -s 6 -t int -s 7 -t int -s 8 -t int -s 9 >/dev/null 2>&1 || true
+    xfconf-query -c xfce4-panel -p /plugins/plugin-1 -n -t string -s whiskermenu >/dev/null 2>&1 || true
+    xfconf-query -c xfce4-panel -p /plugins/plugin-3 -n -t string -s tasklist >/dev/null 2>&1 || true
+  fi
+  xfconf-query -c xfce4-panel -p /panels/panel-2 -r -R >/dev/null 2>&1 || true
+  if [[ "\${ONCE}" -eq 1 ]]; then
+    xfce4-panel -r >/dev/null 2>&1 || true
+  fi
+fi
+
+# Keep a single Plank instance; apply dock settings if gsettings can talk to the session.
+if have gsettings; then
+  schema="net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
+  gsettings set "\${schema}" position bottom >/dev/null 2>&1 || true
+  gsettings set "\${schema}" hide-mode none >/dev/null 2>&1 || true
+  gsettings set "\${schema}" theme Transparent >/dev/null 2>&1 || true
+  gsettings set "\${schema}" auto-pinning false >/dev/null 2>&1 || true
+  gsettings set "\${schema}" zoom-enabled false >/dev/null 2>&1 || true
+  items_file="\${HOME}/.config/xfce-xp-luna/plank-dock-items"
+  if [[ -s "\${items_file}" ]]; then
+    # File is a single GSettings array literal, e.g. ['org.xfce.terminal.desktop']
+    items="$(cat "\${items_file}")"
+    gsettings set "\${schema}" dock-items "\${items}" >/dev/null 2>&1 || true
+  fi
+fi
+
+if [[ "\${ONCE}" -eq 1 ]]; then
+  mkdir -p "\$(dirname "\${APPLY_STAMP}")"
+  date -Iseconds > "\${APPLY_STAMP}" 2>/dev/null || true
+  if [[ -f "\${APPLY_DESKTOP}" ]]; then
+    if grep -q '^Hidden=' "\${APPLY_DESKTOP}"; then
+      sed -i 's/^Hidden=.*/Hidden=true/' "\${APPLY_DESKTOP}"
+    else
+      printf '\\nHidden=true\\n' >> "\${APPLY_DESKTOP}"
+    fi
+  fi
+fi
+exit 0
+EOF
+  chmod 755 "${APPLY_BIN}"
+  cat > "${APPLY_DESKTOP}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Apply XP Luna theme
+Comment=Applies the Windows XP Luna theme, panel, and wallpaper once on the first XFCE login
+Exec=${APPLY_BIN} --once
+Terminal=false
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Phase=Application
+X-GNOME-Autostart-Delay=1
+Hidden=false
+EOF
+  log "Installed one-shot autostart ${APPLY_DESKTOP}"
+}
+
+
+apply_appearance() {
+  install_wallpaper
+  write_appearance_xml
+  write_system_xfconf_fallback
+  install_theme_apply_autostart
+  if xfconf_ok; then
+    log "Applying GTK, icon, cursor, window theme, and wallpaper as ${TARGET_USER}"
+    xfconf_as_target -c xsettings -p /Net/ThemeName -n -t string -s "${THEME_GTK}" || true
+    xfconf_as_target -c xsettings -p /Net/IconThemeName -n -t string -s "${ICON_OVERRIDE}" || true
+    local cursor
+    cursor="$(cursor_theme_name || true)"
+    if [[ -n "${cursor}" ]]; then
+      xfconf_as_target -c xsettings -p /Gtk/CursorThemeName -n -t string -s "${cursor}" || true
+    fi
+    if [[ -d "${HOME}/.themes/${THEME_GTK}/xfwm4" || -d "${SYS_THEME_ROOT}/${THEME_GTK}/xfwm4" ]]; then
+      xfconf_as_target -c xfwm4 -p /general/theme -n -t string -s "${THEME_GTK}" || true
+    fi
+    if [[ -n "${WALLPAPER_PATH:-}" && -f "${WALLPAPER_PATH}" ]]; then
+      local p
+      while IFS= read -r p; do
+        [[ -n "${p}" ]] || continue
+        xfconf_as_target -c xfce4-desktop -p "${p}" -n -t string -s "${WALLPAPER_PATH}" || true
+      done < <(xfconf_as_target -c xfce4-desktop -l 2>/dev/null | grep -E 'last-image$' || true)
+      xfconf_as_target -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/last-image -n -t string -s "${WALLPAPER_PATH}" || true
+      xfconf_as_target -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/image-style -n -t int -s 5 || true
+    fi
+  else
+    log "xfconfd is not running for ${TARGET_USER}; wrote ~/.config/xfce4/xfconf XML, a system default fallback, and a one-shot autostart so the theme applies on the next XFCE login"
+  fi
+}
+
+xfconf_set_uint() { xfconf_as_target -c "$1" -p "$2" -n -t uint -s "$3"; }
+xfconf_set_bool() { xfconf_as_target -c "$1" -p "$2" -n -t bool -s "$3"; }
+xfconf_set_str()  { xfconf_as_target -c "$1" -p "$2" -n -t string -s "$3"; }
 
 apply_panel() {
-  xfconf_ok || { warn "xfconfd not running; panel layout will apply on next XFCE login"; return 0; }
-
   local plugins=(
     "1:whiskermenu"
     "2:separator"
-    "3:clock"
-    "4:separator"
-    "5:systray"
-    "6:pulseaudio"
-    "7:power-manager-plugin"
-    "8:notification-plugin"
   )
+  if valid_plugin_name tasklist >/dev/null; then
+    plugins+=("3:tasklist" "4:separator" "5:systray" "6:pulseaudio" "7:power-manager-plugin" "8:notification-plugin" "9:clock")
+  else
+    warn "tasklist plugin is not installed; the bottom taskbar will not show window buttons"
+    plugins+=("3:separator" "4:systray" "5:pulseaudio" "6:power-manager-plugin" "7:notification-plugin" "8:clock")
+  fi
   local spec id want got fixed
   for spec in "${plugins[@]}"; do
     id="${spec%%:*}"
     want="${spec##*:}"
     want="$(valid_plugin_name "${want}")" || die "Required panel plugin '${spec##*:}' is not installed"
-    if xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" >/dev/null 2>&1; then
-      got="$(xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
+    if xfconf_ok && xfconf_as_target -c xfce4-panel -p "/plugins/plugin-${id}" >/dev/null 2>&1; then
+      got="$(xfconf_as_target -c xfce4-panel -p "/plugins/plugin-${id}" 2>/dev/null || true)"
       if [[ "${got}" != "${want}" ]]; then
         fixed="$(valid_plugin_name "${got}" || true)"
         if [[ "${fixed}" == "${want}" ]]; then
           log "Fixing panel plugin-${id} alias '${got}' -> '${want}'"
         else
           log "Setting panel plugin-${id} to '${want}' (was '${got}')"
-          xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" -r -R || true
+          xfconf_as_target -c xfce4-panel -p "/plugins/plugin-${id}" -r -R || true
         fi
-        xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" -n -t string -s "${want}"
+        xfconf_as_target -c xfce4-panel -p "/plugins/plugin-${id}" -n -t string -s "${want}" || true
       fi
-    else
-      xfconf-query -c xfce4-panel -p "/plugins/plugin-${id}" -n -t string -s "${want}"
+    elif xfconf_ok; then
+      xfconf_as_target -c xfce4-panel -p "/plugins/plugin-${id}" -n -t string -s "${want}" || true
     fi
   done
 
-  xfconf_set_bool xfce4-panel /plugins/plugin-2/expand true
-  xfconf_set_uint xfce4-panel /plugins/plugin-2/style 0
-  xfconf_set_uint xfce4-panel /plugins/plugin-3/mode 2
-  xfconf_set_uint xfce4-panel /plugins/plugin-3/digital-layout 1
-  xfconf_set_str  xfce4-panel /plugins/plugin-3/digital-time-format "${CLOCK_FMT}"
-  xfconf_set_str  xfce4-panel /plugins/plugin-3/digital-time-font "${CLOCK_FONT}"
-  xfconf_set_str  xfce4-panel /plugins/plugin-3/tooltip-format "${CLOCK_TOOLTIP}"
-  xfconf_set_bool xfce4-panel /plugins/plugin-4/expand true
-  xfconf_set_uint xfce4-panel /plugins/plugin-4/style 0
-  xfconf_set_bool xfce4-panel /plugins/plugin-5/square-icons true
+  # Always persist the layout as XML so the next XFCE login (or a TTY/sudo
+  # install with no xfconfd) still gets the XP bottom taskbar.
+  write_panel_xml
+  write_system_xfconf_fallback
+  install_theme_apply_autostart
 
-  # Single top panel. Remove a leftover default bottom panel if present.
-  xfconf-query -c xfce4-panel -p /panels --force-array -t int -s 1
-  xfconf_set_str  xfce4-panel /panels/panel-1/position 'p=6;x=0;y=0'
+  if ! xfconf_ok; then
+    log "xfconfd is not running for ${TARGET_USER}; wrote xfce4-panel.xml and a one-shot autostart so the bottom taskbar applies on the next XFCE login"
+    return 0
+  fi
+
+  local id want clock_id="" tasklist_id="" tray_id="" expand_sep=""
+  for spec in "${plugins[@]}"; do
+    id="${spec%%:*}"
+    want="${spec##*:}"
+    case "${want}" in
+      clock) clock_id="${id}" ;;
+      tasklist) tasklist_id="${id}" ;;
+      systray) tray_id="${id}" ;;
+      separator)
+        # The separator after the tasklist (or after Start, if no tasklist) expands.
+        if [[ -n "${tasklist_id}" && -z "${expand_sep}" && "${id}" -gt "${tasklist_id}" ]]; then
+          expand_sep="${id}"
+        fi
+        ;;
+    esac
+  done
+  [[ -n "${expand_sep}" ]] || expand_sep=3
+
+  for spec in "${plugins[@]}"; do
+    id="${spec%%:*}"
+    want="${spec##*:}"
+    if [[ "${want}" == "separator" ]]; then
+      if [[ "${id}" == "${expand_sep}" ]]; then
+        xfconf_set_bool xfce4-panel "/plugins/plugin-${id}/expand" true
+      else
+        xfconf_set_bool xfce4-panel "/plugins/plugin-${id}/expand" false
+      fi
+      xfconf_set_uint xfce4-panel "/plugins/plugin-${id}/style" 0
+    fi
+  done
+  if [[ -n "${clock_id}" ]]; then
+    xfconf_set_uint xfce4-panel "/plugins/plugin-${clock_id}/mode" 2
+    xfconf_set_uint xfce4-panel "/plugins/plugin-${clock_id}/digital-layout" 1
+    xfconf_set_str  xfce4-panel "/plugins/plugin-${clock_id}/digital-time-format" "${CLOCK_FMT}"
+    xfconf_set_str  xfce4-panel "/plugins/plugin-${clock_id}/digital-time-font" "${CLOCK_FONT}"
+    xfconf_set_str  xfce4-panel "/plugins/plugin-${clock_id}/tooltip-format" "${CLOCK_TOOLTIP}"
+  fi
+  if [[ -n "${tray_id}" ]]; then
+    xfconf_set_bool xfce4-panel "/plugins/plugin-${tray_id}/square-icons" true
+  fi
+  if [[ -n "${tasklist_id}" ]]; then
+    xfconf_set_bool xfce4-panel "/plugins/plugin-${tasklist_id}/expand" true
+    xfconf_set_bool xfce4-panel "/plugins/plugin-${tasklist_id}/show-handle" false
+  fi
+
+  # Single bottom XP taskbar. Remove a leftover default top/bottom extra panel.
+  local ids_args=()
+  for spec in "${plugins[@]}"; do
+    ids_args+=(-t int -s "${spec%%:*}")
+  done
+  xfconf_as_target -c xfce4-panel -p /panels --force-array -t int -s 1 || true
+  xfconf_set_str  xfce4-panel /panels/panel-1/position "${PANEL_POSITION}"
   xfconf_set_uint xfce4-panel /panels/panel-1/length 100
   xfconf_set_uint xfce4-panel /panels/panel-1/size 32
   xfconf_set_uint xfce4-panel /panels/panel-1/icon-size 16
   xfconf_set_bool xfce4-panel /panels/panel-1/position-locked true
   xfconf_set_str  xfce4-panel /panels/panel-1/output-name Primary
-  xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array \
-    -t int -s 1 -t int -s 2 -t int -s 3 -t int -s 4 \
-    -t int -s 5 -t int -s 6 -t int -s 7 -t int -s 8
+  xfconf_as_target -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "${ids_args[@]}" || true
 
-  if xfconf-query -c xfce4-panel -p /panels/panel-2 >/dev/null 2>&1; then
-    xfconf-query -c xfce4-panel -p /panels/panel-2 -r -R || true
+  if xfconf_as_target -c xfce4-panel -p /panels/panel-2 >/dev/null 2>&1; then
+    xfconf_as_target -c xfce4-panel -p /panels/panel-2 -r -R || true
   fi
 
   if xfce_session_live; then
@@ -1767,7 +2315,7 @@ install_display_layout_autostart() {
 [Desktop Entry]
 Type=Application
 Name=Apply XFCE display layout
-Comment=Re-apply the saved display layout by EDID and keep the top panel on the primary monitor
+Comment=Re-apply the saved display layout by EDID and keep the panel on the primary monitor
 Exec=${LAYOUT_BIN}
 Icon=video-display
 Terminal=false
@@ -2141,7 +2689,7 @@ map_favorite_desktop() {
 }
 
 plank_write_dockitem() {
-  local desk="$1" path launch
+  local desk="$1" path
   if [[ "${desk}" == "thunar.desktop" && -f "${THUNAR_DESKTOP_USER}" ]]; then
     path="${THUNAR_DESKTOP_USER}"
   else
@@ -2157,25 +2705,84 @@ plank_write_dockitem() {
 
 plank_existing_items() {
   have gsettings || return 1
-  gsettings get net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/ dock-items 2>/dev/null \
+  gsettings_as_target get net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/ dock-items 2>/dev/null \
     | grep -qv '@as \[\]'
+}
+
+dedupe_plank_launchers() {
+  local dir="${HOME}/.config/plank/dock1/launchers"
+  [[ -d "${dir}" ]] || return 0
+  python3 - "${dir}" <<'PY'
+import sys
+from pathlib import Path
+d = Path(sys.argv[1])
+seen = {}
+for path in sorted(d.glob("*.dockitem")):
+    launcher = ""
+    for line in path.read_text(errors="ignore").splitlines():
+        if line.startswith("Launcher="):
+            launcher = line.split("=", 1)[1].strip()
+            break
+    key = launcher or path.name
+    if key in seen:
+        path.unlink()
+        continue
+    seen[key] = path.name
+print(chr(10).join(seen.values()))
+PY
+}
+
+hide_extra_plank_autostarts() {
+  local f base dest
+  mkdir -p "${HOME}/.config/autostart"
+  # User file with the same desktop-id overrides /etc/xdg/autostart.
+  # Hide any *other* autostart that would also launch Plank.
+  for f in /etc/xdg/autostart/*.desktop /usr/share/gnome/autostart/*.desktop "${HOME}/.config/autostart/"*.desktop; do
+    [[ -f "${f}" ]] || continue
+    base="$(basename "${f}")"
+    [[ "${base}" == "plank.desktop" ]] && continue
+    grep -qiE '^(Exec=.*plank|Name=Plank)' "${f}" 2>/dev/null || continue
+    dest="${HOME}/.config/autostart/${base}"
+    if [[ "${f}" == "${dest}" ]]; then
+      if ! grep -q '^Hidden=true' "${dest}"; then
+        if grep -q '^Hidden=' "${dest}"; then
+          sed -i 's/^Hidden=.*/Hidden=true/' "${dest}"
+        else
+          printf '
+Hidden=true
+' >> "${dest}"
+        fi
+        log "Disabled extra Plank autostart ${dest}"
+      fi
+      continue
+    fi
+    if [[ ! -f "${dest}" ]] || ! grep -q '^Hidden=true' "${dest}"; then
+      printf '%s\n' '[Desktop Entry]' 'Hidden=true' > "${dest}"
+      log "Disabled extra Plank autostart ${f} via ${dest}"
+    fi
+  done
 }
 
 apply_plank() {
   local schema="net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
   mkdir -p "${HOME}/.config/plank/dock1/launchers"
-  have gsettings || { warn "gsettings not found; skipping Plank pin setup"; return 0; }
 
-  gsettings set "${schema}" position 'bottom'
-  gsettings set "${schema}" hide-mode 'none'
-  gsettings set "${schema}" theme 'Transparent'
-  gsettings set "${schema}" icon-size 48
-  gsettings set "${schema}" alignment 'center'
-  gsettings set "${schema}" items-alignment 'center'
-  gsettings set "${schema}" auto-pinning false
-  gsettings set "${schema}" pinned-only false
-  gsettings set "${schema}" zoom-enabled false
-  gsettings set "${schema}" show-dock-item false
+  hide_extra_plank_autostarts
+  if have gsettings; then
+    gsettings_as_target set "${schema}" position 'bottom' || true
+    gsettings_as_target set "${schema}" hide-mode 'none' || true
+    gsettings_as_target set "${schema}" theme 'Transparent' || true
+    gsettings_as_target set "${schema}" icon-size 48 || true
+    gsettings_as_target set "${schema}" alignment 'center' || true
+    gsettings_as_target set "${schema}" items-alignment 'center' || true
+    gsettings_as_target set "${schema}" auto-pinning false || true
+    gsettings_as_target set "${schema}" pinned-only false || true
+    gsettings_as_target set "${schema}" zoom-enabled false || true
+    gsettings_as_target set "${schema}" show-dock-item false || true
+    gsettings_as_target set net.launchpad.plank.enabled-docks "['dock1']" || true
+  else
+    warn "gsettings not found; will write launchers and apply dock settings on the next XFCE login"
+  fi
 
   # Always keep the Thunar/Files pin on the XP folder override.
   if [[ -f "${HOME}/.config/plank/dock1/launchers/thunar.dockitem" || -f "${THUNAR_DESKTOP_USER}" ]]; then
@@ -2215,26 +2822,53 @@ for a in apps:
 PY
 )
     if ((${#items[@]})); then
-      local fmt
-      fmt="$(printf "'%s', " "${items[@]}")"
+      local fmt unique=() seen=""
+      # Dedupe by dockitem name so reruns and GNOME-favorite mapping cannot pin twice.
+      for item in "${items[@]}"; do
+        [[ " ${seen} " == *" ${item} "* ]] && continue
+        unique+=("${item}")
+        seen="${seen} ${item}"
+      done
+      fmt="$(printf "'%s', " "${unique[@]}")"
       fmt="[${fmt%, }]"
-      gsettings set "${schema}" dock-items "${fmt}"
+      gsettings_as_target set "${schema}" dock-items "${fmt}" || true
+      mkdir -p "${HOME}/.config/xfce-xp-luna"
+      printf '%s\n' "${fmt}" > "${HOME}/.config/xfce-xp-luna/plank-dock-items"
     fi
   fi
 
-  mkdir -p "${HOME}/.config/autostart"
-  cat > "${PLANK_AUTOSTART}" <<'EOF'
+  # Drop leftover duplicate launcher files (same target, two .dockitem names).
+  dedupe_plank_launchers >/dev/null || true
+
+  mkdir -p "${HOME}/.config/autostart" "${HOME}/.local/bin"
+  # Idempotent wrapper: never start a second Plank if one is already running
+  # (system autostart + this file, or a restored XFCE session, can both try).
+  cat > "${HOME}/.local/bin/xfce-xp-luna-plank" <<'EOF'
+#!/bin/sh
+exec 9>/tmp/xfce-xp-luna-plank-${USER}.lock
+if ! flock -n 9; then
+  exit 0
+fi
+if pgrep -u "${USER}" -x plank >/dev/null 2>&1; then
+  exit 0
+fi
+exec plank "$@"
+EOF
+  chmod 755 "${HOME}/.local/bin/xfce-xp-luna-plank"
+  cat > "${PLANK_AUTOSTART}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Plank
 Comment=Dock
-Exec=plank
+Exec=${HOME}/.local/bin/xfce-xp-luna-plank
 Icon=plank
 Terminal=false
 Categories=Utility;
 OnlyShowIn=XFCE;
 X-GNOME-Autostart-enabled=true
+Hidden=false
 EOF
+  hide_extra_plank_autostarts
 
   if xfce_session_live; then
     restart_plank || warn "Plank did not start"
@@ -2610,6 +3244,28 @@ cmd_remove() {
   remove_path "${HOME}/.icons/${ICON_OVERRIDE}"
   remove_path "${HOME}/.local/share/icons/${ICON_BASE}"
   remove_path "${HOME}/.local/share/icons/${ICON_OVERRIDE}"
+  if can_write_system; then
+    remove_xp_themes_in "${SYS_THEME_ROOT}"
+    remove_path "${SYS_ICON_ROOT}/${ICON_BASE}"
+    remove_path "${SYS_ICON_ROOT}/${ICON_OVERRIDE}"
+    remove_path "${SYS_WALL_ROOT}"
+    local xf
+    for xf in "${SYS_XFCONF_ROOT}" "${XUBUNTU_XFCONF_ROOT}"; do
+      [[ -d "${xf}" ]] || continue
+      local f
+      for f in xsettings.xml xfwm4.xml xfce4-desktop.xml xfce4-panel.xml; do
+        if [[ -f "${xf}/${f}" ]] && grep -q 'xfce-xp-luna-automated-setup' "${xf}/${f}"; then
+          remove_path "${xf}/${f}"
+        fi
+      done
+    done
+  fi
+  remove_path "${APPLY_BIN}"
+  remove_path "${APPLY_DESKTOP}"
+  remove_path "${APPLY_STAMP}"
+  remove_path "${HOME}/.local/bin/xfce-xp-luna-plank"
+  remove_path "${HOME}/.local/share/backgrounds/xfce-xp-luna"
+  remove_path "${HOME}/.config/xfce-xp-luna"
 
   # A backup taken after an earlier install may already contain *our*
   # Thunar override (Icon= points at Windows-XP-Jeff). Treat that as ours
@@ -2911,18 +3567,24 @@ cmd_verify() {
   if [[ "${skip_session}" -eq 1 ]]; then
     pass_skip "plank running" "${skip_msg}"
   elif pgrep -u "${TARGET_USER}" -x plank >/dev/null 2>&1; then
-    pass_fail "plank running" 1 "pid $(pgrep -u "${TARGET_USER}" -x plank | tr '\n' ' ')"
+    local plank_n
+    plank_n="$(pgrep -u "${TARGET_USER}" -x plank | wc -l)"
+    if [[ "${plank_n}" -gt 1 ]]; then
+      pass_fail "plank running" 0 "multiple plank processes (${plank_n}): $(pgrep -u "${TARGET_USER}" -x plank | tr '\n' ' ')"
+    else
+      pass_fail "plank running" 1 "pid $(pgrep -u "${TARGET_USER}" -x plank | tr '\n' ' ')"
+    fi
   else
     pass_fail "plank running" 0 "not running"
   fi
 
   # Theme dirs and xfconf values
-  if [[ -d "${HOME}/.themes/${THEME_GTK}" || -d "${HOME}/.local/share/themes/${THEME_GTK}" ]]; then
+  if [[ -d "${HOME}/.themes/${THEME_GTK}" || -d "${HOME}/.local/share/themes/${THEME_GTK}" || -d "${SYS_THEME_ROOT}/${THEME_GTK}" ]]; then
     pass_fail "Luna theme installed" 1 "${THEME_GTK}"
   else
-    pass_fail "Luna theme installed" 0 "missing ~/.themes/${THEME_GTK}"
+    pass_fail "Luna theme installed" 0 "missing ~/.themes/${THEME_GTK} and ${SYS_THEME_ROOT}/${THEME_GTK}"
   fi
-  if [[ -d "${HOME}/.icons/${ICON_BASE}" || -d "${HOME}/.local/share/icons/${ICON_BASE}" ]]; then
+  if [[ -d "${HOME}/.icons/${ICON_BASE}" || -d "${HOME}/.local/share/icons/${ICON_BASE}" || -d "${SYS_ICON_ROOT}/${ICON_BASE}" ]]; then
     pass_fail "XP icon theme installed" 1 "${ICON_BASE}"
   else
     pass_fail "XP icon theme installed" 0 "missing ${ICON_BASE}"
@@ -2931,6 +3593,35 @@ cmd_verify() {
     pass_fail "folder icon override" 1 "${OVERRIDE_THEME}"
   else
     pass_fail "folder icon override" 0 "missing ${OVERRIDE_THEME}"
+  fi
+
+  # Settings persisted even when xfconfd was not running at install time
+  local xs_xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
+  local panel_xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
+  if [[ -f "${xs_xml}" ]] && grep -qF "${THEME_GTK}" "${xs_xml}" && grep -qF "${ICON_OVERRIDE}" "${xs_xml}"; then
+    pass_fail "theme settings written for ${TARGET_USER}" 1 "${xs_xml}"
+  else
+    pass_fail "theme settings written for ${TARGET_USER}" 0 "missing ThemeName in ${xs_xml}"
+  fi
+  if [[ -f "${panel_xml}" ]] && grep -q 'whiskermenu' "${panel_xml}" && grep -qE 'p=8;|p=10;|p=11;' "${panel_xml}"; then
+    pass_fail "XP bottom taskbar layout written" 1 "${PANEL_POSITION}"
+  elif [[ -f "${panel_xml}" ]]; then
+    pass_fail "XP bottom taskbar layout written" 0 "xfce4-panel.xml is present but is not a bottom Whisker taskbar"
+  else
+    pass_fail "XP bottom taskbar layout written" 0 "missing ${panel_xml}"
+  fi
+
+  local plank_autos=0 f
+  for f in "${HOME}/.config/autostart/"*.desktop; do
+    [[ -f "${f}" ]] || continue
+    grep -q '^Hidden=true' "${f}" && continue
+    grep -qiE '^(Exec=.*(plank|xfce-xp-luna-plank)|Name=Plank)' "${f}" || continue
+    plank_autos=$((plank_autos + 1))
+  done
+  if [[ -f "${PLANK_AUTOSTART}" ]] && ! grep -q '^Hidden=true' "${PLANK_AUTOSTART}" && [[ "${plank_autos}" -eq 1 ]]; then
+    pass_fail "single Plank autostart" 1 "${PLANK_AUTOSTART}"
+  else
+    pass_fail "single Plank autostart" 0 "enabled plank autostart entries: ${plank_autos}"
   fi
 
   if [[ "${skip_session}" -eq 1 ]]; then
@@ -3039,10 +3730,10 @@ cmd_install() {
   if confirm "Set up the Plank dock and pinned apps?" y; then
     DO_STEP_PLANK=1
   fi
-  if confirm "Apply the GNOME-like top panel layout and plugins?" y; then
+  if confirm "Apply the XP bottom taskbar (Whisker Start button) and remove the default top panel?" y; then
     DO_STEP_PANEL=1
   fi
-  if confirm "Install the login-time display-layout autostart (keeps the top panel on the primary monitor)?" y; then
+  if confirm "Install the login-time display-layout autostart (keeps the panel on the primary monitor)?" y; then
     DO_STEP_DISPLAY=1
   fi
   if [[ "${DO_XP_LOGIN}" -eq 1 ]]; then
@@ -3067,7 +3758,7 @@ cmd_install() {
   [[ "${DO_STEP_THEME}" -eq 1 ]] && plan+=("Install the XP Luna theme and icons")
   [[ "${DO_STEP_THUNAR}" -eq 1 ]] && plan+=("Set the Thunar folder icon to the XP yellow folder")
   [[ "${DO_STEP_PLANK}" -eq 1 ]] && plan+=("Set up the Plank dock and pinned apps")
-  [[ "${DO_STEP_PANEL}" -eq 1 ]] && plan+=("Apply the GNOME-like top panel layout and plugins")
+  [[ "${DO_STEP_PANEL}" -eq 1 ]] && plan+=("Apply the XP bottom taskbar (Whisker Start) and remove the default top panel")
   [[ "${DO_STEP_DISPLAY}" -eq 1 ]] && plan+=("Install the login-time display-layout autostart")
   [[ "${DO_STEP_XP_LOGIN}" -eq 1 ]] && plan+=("Install the XP Welcome login screen (replaces GDM on next boot)")
 
