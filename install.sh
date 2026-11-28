@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.14.0"
+VERSION="1.15.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -63,6 +63,17 @@ APPLY_DESKTOP="${HOME}/.config/autostart/xfce-xp-luna-apply.desktop"
 APPLY_STAMP="${BACKUP_ROOT}/theme-applied"
 # p=8 is the usual XFCE value for a bottom (south) horizontal panel; p=6 is the top panel.
 PANEL_POSITION="p=8;x=0;y=0"
+PANEL_SIZE=32
+PLANK_ICON_SIZE=48
+PLANK_ABOVE_GAP=8
+PLANK_THEME_NAME="XPLuna"
+# Public mirrors of the Windows XP Bliss photograph (Charles O'Rear).
+# The image is not stored in this repository (Microsoft holds the copyright).
+BLISS_URLS=(
+  "https://archive.org/download/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
+  "https://ia600706.us.archive.org/28/items/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
+  "https://ia801007.us.archive.org/13/items/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
+)
 XP_DESKTOP_COLOR="#3A6EA5"
 ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
 PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
@@ -1549,25 +1560,248 @@ dest.write_bytes(png)
 PY
 }
 
+# Print "WIDTHxHEIGHT jpeg N bytes" and return 0 if path is a usable Bliss-sized JPEG.
+wallpaper_is_usable_jpeg() {
+  local path="$1"
+  python3 - "${path}" <<'PY'
+import struct, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(1)
+data = p.read_bytes()
+if len(data) < 20000 or len(data) > 20_000_000:
+    sys.exit(1)
+if data[:3] != b"\xff\xd8\xff":
+    sys.exit(1)
+i = 2
+w = h = 0
+while i + 9 < len(data):
+    if data[i] != 0xFF:
+        i += 1
+        continue
+    marker = data[i + 1]
+    if marker in (0xD8, 0xD9) or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+        i += 2
+        continue
+    seglen = struct.unpack(">H", data[i + 2:i + 4])[0]
+    if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+        h, w = struct.unpack(">HH", data[i + 5:i + 9])
+        break
+    if seglen < 2:
+        break
+    i += 2 + seglen
+if w < 800 or h < 600:
+    sys.exit(1)
+print(f"{w}x{h} jpeg {len(data)} bytes")
+sys.exit(0)
+PY
+}
+
+# Try each public mirror. Prints the successful URL on stdout.
+download_bliss() {
+  local dest="$1" url tmp=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/xfce-xp-luna-bliss.XXXXXX.jpg")"
+  for url in "${BLISS_URLS[@]}"; do
+    log "Trying to download the Windows XP Bliss wallpaper from ${url}"
+    if have curl && curl -fsSL --retry 2 --max-time 90 -A "xfce-xp-luna-automated-setup/${VERSION}" -o "${tmp}" "${url}"; then
+      if wallpaper_is_usable_jpeg "${tmp}" >/dev/null; then
+        mkdir -p "$(dirname "${dest}")"
+        mv -f "${tmp}" "${dest}"
+        printf '%s\n' "${url}"
+        return 0
+      fi
+      warn "Downloaded file from ${url} was not a usable JPEG (size/type/dimensions); trying the next mirror"
+    else
+      warn "Download failed from ${url}"
+    fi
+  done
+  rm -f "${tmp}"
+  return 1
+}
+
+wallpaper_known_prefixes() {
+  printf '%s\n' \
+    /backdrop/screen0/monitor0 \
+    /backdrop/screen0/monitor0/workspace0 \
+    /backdrop/screen0/monitor0/workspace1 \
+    /backdrop/screen0/monitor1 \
+    /backdrop/screen0/monitor1/workspace0 \
+    /backdrop/screen0/monitorVirtual-1 \
+    /backdrop/screen0/monitorVirtual-1/workspace0 \
+    /backdrop/screen0/monitorVirtual-1/workspace1 \
+    /backdrop/screen0/monitorqxl-0 \
+    /backdrop/screen0/monitorqxl-0/workspace0 \
+    /backdrop/screen0/monitorQXL-0 \
+    /backdrop/screen0/monitorQXL-0/workspace0 \
+    /backdrop/screen0/monitorQxl-0 \
+    /backdrop/screen0/monitorQxl-0/workspace0
+}
+
+# Merge last-image / image-style=5 / color-style=0 for every existing backdrop
+# key and for well-known VM monitor names (monitorVirtual-1, monitorqxl-0, ...).
+write_desktop_wallpaper_xml() {
+  local xml="$1" wp="$2"
+  python3 - "${xml}" "${wp}" "${XP_DESKTOP_COLOR}" <<'PY'
+import sys, xml.etree.ElementTree as ET
+from pathlib import Path
+
+dest, wallpaper, color = sys.argv[1], sys.argv[2], sys.argv[3]
+known = [
+    "monitor0", "monitor1",
+    "monitorVirtual-1", "monitorVirtual1",
+    "monitorqxl-0", "monitorQXL-0", "monitorQxl-0",
+]
+
+def load():
+    if dest.exists():
+        try:
+            return ET.parse(dest)
+        except Exception:
+            pass
+    return ET.ElementTree(ET.Element("channel", name="xfce4-desktop", version="1.0"))
+
+def ensure(parent, name, typ="empty"):
+    for child in list(parent):
+        if child.tag == "property" and child.attrib.get("name") == name:
+            return child
+    return ET.SubElement(parent, "property", name=name, type=typ)
+
+def set_leaf(parent, name, typ, value):
+    node = ensure(parent, name, typ)
+    node.attrib["type"] = typ
+    node.attrib["value"] = value
+    return node
+
+def color_uints(hexcolor):
+    h = hexcolor.lstrip("#")
+    if len(h) != 6:
+        h = "3A6EA5"
+    rgb = tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+    return tuple(int(round(c * 65535 / 255)) for c in rgb) + (65535,)
+
+def set_color1(slot):
+    node = ensure(slot, "color1", "array")
+    node.attrib["type"] = "array"
+    node.attrib.pop("value", None)
+    for child in list(node):
+        node.remove(child)
+    for n in color_uints(color):
+        ET.SubElement(node, "value", type="uint", value=str(n))
+
+def apply_slot(slot):
+    set_leaf(slot, "image-style", "int", "5")
+    set_leaf(slot, "color-style", "int", "0")
+    set_color1(slot)
+    if wallpaper:
+        set_leaf(slot, "last-image", "string", wallpaper)
+
+tree = load()
+root = tree.getroot()
+root.attrib["name"] = "xfce4-desktop"
+root.attrib.setdefault("version", "1.0")
+
+# Update every backdrop slot already present
+for prop in root.iter("property"):
+    name = prop.attrib.get("name", "")
+    if name == "last-image" and wallpaper:
+        prop.attrib["type"] = "string"
+        prop.attrib["value"] = wallpaper
+    elif name == "image-style":
+        prop.attrib["type"] = "int"
+        prop.attrib["value"] = "5"
+    elif name == "color-style":
+        prop.attrib["type"] = "int"
+        prop.attrib["value"] = "0"
+
+backdrop = ensure(root, "backdrop", "empty")
+backdrop.attrib["type"] = "empty"
+screen = ensure(backdrop, "screen0", "empty")
+screen.attrib["type"] = "empty"
+for mon in known:
+    mnode = ensure(screen, mon, "empty")
+    mnode.attrib["type"] = "empty"
+    apply_slot(mnode)
+    for ws in ("workspace0", "workspace1"):
+        wnode = ensure(mnode, ws, "empty")
+        wnode.attrib["type"] = "empty"
+        apply_slot(wnode)
+
+dest.parent.mkdir(parents=True, exist_ok=True)
+tree.write(dest, encoding="UTF-8", xml_declaration=True)
+text = dest.read_text()
+if "xfce-xp-luna-automated-setup" not in text:
+    if text.startswith("<?xml"):
+        end = text.find("?>")
+        text = text[:end + 2] + "\n<!-- Managed by xfce-xp-luna-automated-setup -->" + text[end + 2:]
+    else:
+        text = "<!-- Managed by xfce-xp-luna-automated-setup -->\n" + text
+    dest.write_text(text)
+PY
+}
+
+apply_wallpaper_xfconf() {
+  local wp="${WALLPAPER_PATH:-}" prefix p
+  [[ -n "${wp}" && -f "${wp}" ]] || return 0
+  while IFS= read -r p; do
+    [[ -n "${p}" ]] || continue
+    case "${p}" in
+      *last-image)
+        xfconf_as_target -c xfce4-desktop -p "${p}" -n -t string -s "${wp}" || true
+        ;;
+      *image-style)
+        xfconf_as_target -c xfce4-desktop -p "${p}" -n -t int -s 5 || true
+        ;;
+      *color-style)
+        xfconf_as_target -c xfce4-desktop -p "${p}" -n -t int -s 0 || true
+        ;;
+    esac
+  done < <(xfconf_as_target -c xfce4-desktop -l 2>/dev/null | grep -E '/backdrop/' || true)
+  while IFS= read -r prefix; do
+    [[ -n "${prefix}" ]] || continue
+    xfconf_as_target -c xfce4-desktop -p "${prefix}/last-image" -n -t string -s "${wp}" || true
+    xfconf_as_target -c xfce4-desktop -p "${prefix}/image-style" -n -t int -s 5 || true
+    xfconf_as_target -c xfce4-desktop -p "${prefix}/color-style" -n -t int -s 0 || true
+  done < <(wallpaper_known_prefixes)
+  if xfce_session_live && have xfdesktop; then
+    run_as_target xfdesktop --reload >/dev/null 2>&1 || run_as_target xfdesktop -R >/dev/null 2>&1 || true
+  fi
+}
+
 install_wallpaper() {
-  local dest_sys="${SYS_WALL_ROOT}/xp-landscape.png"
-  local dest_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"
-  local dest=""
+  local dest_sys="${SYS_WALL_ROOT}/bliss.jpg"
+  local dest_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/bliss.jpg"
+  local fallback_sys="${SYS_WALL_ROOT}/xp-landscape.png"
+  local fallback_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"
+  local dest_bliss fallback url detail=""
   if can_write_system; then
-    dest="${dest_sys}"
+    dest_bliss="${dest_sys}"
+    fallback="${fallback_sys}"
   else
-    dest="${dest_user}"
+    dest_bliss="${dest_user}"
+    fallback="${fallback_user}"
   fi
-  if [[ ! -s "${dest}" ]]; then
-    log "Creating an XP-style landscape wallpaper at ${dest}"
-    generate_xp_wallpaper "${dest}"
+  mkdir -p "$(dirname "${dest_bliss}")" "$(dirname "${fallback}")"
+
+  if detail="$(wallpaper_is_usable_jpeg "${dest_bliss}")"; then
+    log "Using the already installed Windows XP Bliss wallpaper at ${dest_bliss} (${detail})"
+    WALLPAPER_PATH="${dest_bliss}"
+  elif url="$(download_bliss "${dest_bliss}")"; then
+    detail="$(wallpaper_is_usable_jpeg "${dest_bliss}" || true)"
+    log "Installed the Windows XP Bliss wallpaper at ${dest_bliss} (from ${url}; ${detail})"
+    WALLPAPER_PATH="${dest_bliss}"
+  else
+    if [[ ! -s "${fallback}" ]]; then
+      log "Creating a Bliss-like landscape wallpaper at ${fallback}"
+      generate_xp_wallpaper "${fallback}"
+    fi
+    WALLPAPER_PATH="${fallback}"
+    warn "Could not download the Windows XP Bliss wallpaper from the configured mirrors; using a Bliss-like landscape at ${fallback} instead."
   fi
-  if can_write_system && [[ -s "${dest_sys}" ]]; then
+
+  if can_write_system && [[ -s "${WALLPAPER_PATH}" ]]; then
     mkdir -p "$(dirname "${dest_user}")"
-    cp -a "${dest_sys}" "${dest_user}"
-    WALLPAPER_PATH="${dest_sys}"
-  else
-    WALLPAPER_PATH="${dest}"
+    cp -a "${WALLPAPER_PATH}" "${HOME}/.local/share/backgrounds/xfce-xp-luna/$(basename "${WALLPAPER_PATH}")"
   fi
   export WALLPAPER_PATH
 }
@@ -1683,20 +1917,7 @@ write_appearance_xml() {
   xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
   write_xfconf_xml "${xml}" xfwm4 "/general/theme|string|${THEME_GTK}"
   xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
-  local wp="${WALLPAPER_PATH:-}"
-  local -a desk=(
-    "/backdrop/screen0/monitor0/workspace0/color-style|int|0"
-    "/backdrop/screen0/monitor0/workspace0/image-style|int|5"
-    "/backdrop/screen0/monitor0/color-style|int|0"
-    "/backdrop/screen0/monitor0/image-style|int|5"
-  )
-  if [[ -n "${wp}" ]]; then
-    desk+=(
-      "/backdrop/screen0/monitor0/workspace0/last-image|string|${wp}"
-      "/backdrop/screen0/monitor0/last-image|string|${wp}"
-    )
-  fi
-  write_xfconf_xml "${xml}" xfce4-desktop "${desk[@]}"
+  write_desktop_wallpaper_xml "${xml}" "${WALLPAPER_PATH:-}"
 }
 
 write_panel_xml() {
@@ -1767,6 +1988,7 @@ xml = f'''<?xml version="1.0" encoding="UTF-8"?>
       <property name="size" type="uint" value="32"/>
       <property name="icon-size" type="uint" value="16"/>
       <property name="position-locked" type="bool" value="true"/>
+      <property name="disable-struts" type="bool" value="false"/>
       <property name="output-name" type="string" value="Primary"/>
       <property name="plugin-ids" type="array">
 {ids_xml}
@@ -1828,11 +2050,27 @@ if have xfconf-query; then
   if [[ -n "\${WALLPAPER_PATH}" && -f "\${WALLPAPER_PATH}" ]]; then
     while IFS= read -r p; do
       [[ -n "\$p" ]] || continue
-      xfconf-query -c xfce4-desktop -p "\$p" -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true
-    done < <(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E 'last-image\$' || true)
-    # also the common default paths in case the channel was empty
-    xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/last-image -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true
-    xfconf-query -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/image-style -n -t int -s 5 >/dev/null 2>&1 || true
+      case "\$p" in
+        *last-image) xfconf-query -c xfce4-desktop -p "\$p" -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true ;;
+        *image-style) xfconf-query -c xfce4-desktop -p "\$p" -n -t int -s 5 >/dev/null 2>&1 || true ;;
+        *color-style) xfconf-query -c xfce4-desktop -p "\$p" -n -t int -s 0 >/dev/null 2>&1 || true ;;
+      esac
+    done < <(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E '/backdrop/' || true)
+    for prefix in \
+      /backdrop/screen0/monitor0 \
+      /backdrop/screen0/monitor0/workspace0 \
+      /backdrop/screen0/monitorVirtual-1 \
+      /backdrop/screen0/monitorVirtual-1/workspace0 \
+      /backdrop/screen0/monitorqxl-0 \
+      /backdrop/screen0/monitorqxl-0/workspace0 \
+      /backdrop/screen0/monitorQXL-0 \
+      /backdrop/screen0/monitorQXL-0/workspace0
+    do
+      xfconf-query -c xfce4-desktop -p "\${prefix}/last-image" -n -t string -s "\${WALLPAPER_PATH}" >/dev/null 2>&1 || true
+      xfconf-query -c xfce4-desktop -p "\${prefix}/image-style" -n -t int -s 5 >/dev/null 2>&1 || true
+      xfconf-query -c xfce4-desktop -p "\${prefix}/color-style" -n -t int -s 0 >/dev/null 2>&1 || true
+    done
+    xfdesktop --reload >/dev/null 2>&1 || xfdesktop -R >/dev/null 2>&1 || true
   fi
 fi
 
@@ -1844,6 +2082,7 @@ if have xfconf-query; then
   xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t uint -s 32 >/dev/null 2>&1 || true
   xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -n -t uint -s 16 >/dev/null 2>&1 || true
   xfconf-query -c xfce4-panel -p /panels/panel-1/position-locked -n -t bool -s true >/dev/null 2>&1 || true
+  xfconf-query -c xfce4-panel -p /panels/panel-1/disable-struts -n -t bool -s false >/dev/null 2>&1 || true
   xfconf-query -c xfce4-panel -p /panels/panel-1/output-name -n -t string -s Primary >/dev/null 2>&1 || true
   ids_args=()
   if command -v python3 >/dev/null 2>&1 && [[ -f "\${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" ]]; then
@@ -1883,7 +2122,11 @@ if have gsettings; then
   schema="net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
   gsettings set "\${schema}" position bottom >/dev/null 2>&1 || true
   gsettings set "\${schema}" hide-mode none >/dev/null 2>&1 || true
-  gsettings set "\${schema}" theme Transparent >/dev/null 2>&1 || true
+  gsettings set "\${schema}" theme ${PLANK_THEME_NAME@Q} >/dev/null 2>&1 || true
+  gsettings set "\${schema}" position bottom >/dev/null 2>&1 || true
+  gsettings set "\${schema}" alignment center >/dev/null 2>&1 || true
+  gsettings set "\${schema}" offset 0 >/dev/null 2>&1 || true
+  gsettings set "\${schema}" icon-size ${PLANK_ICON_SIZE} >/dev/null 2>&1 || true
   gsettings set "\${schema}" auto-pinning false >/dev/null 2>&1 || true
   gsettings set "\${schema}" zoom-enabled false >/dev/null 2>&1 || true
   items_file="\${HOME}/.config/xfce-xp-luna/plank-dock-items"
@@ -1942,15 +2185,7 @@ apply_appearance() {
     if [[ -d "${HOME}/.themes/${THEME_GTK}/xfwm4" || -d "${SYS_THEME_ROOT}/${THEME_GTK}/xfwm4" ]]; then
       xfconf_as_target -c xfwm4 -p /general/theme -n -t string -s "${THEME_GTK}" || true
     fi
-    if [[ -n "${WALLPAPER_PATH:-}" && -f "${WALLPAPER_PATH}" ]]; then
-      local p
-      while IFS= read -r p; do
-        [[ -n "${p}" ]] || continue
-        xfconf_as_target -c xfce4-desktop -p "${p}" -n -t string -s "${WALLPAPER_PATH}" || true
-      done < <(xfconf_as_target -c xfce4-desktop -l 2>/dev/null | grep -E 'last-image$' || true)
-      xfconf_as_target -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/last-image -n -t string -s "${WALLPAPER_PATH}" || true
-      xfconf_as_target -c xfce4-desktop -p /backdrop/screen0/monitor0/workspace0/image-style -n -t int -s 5 || true
-    fi
+    apply_wallpaper_xfconf
   else
     log "xfconfd is not running for ${TARGET_USER}; wrote ~/.config/xfce4/xfconf XML, a system default fallback, and a one-shot autostart so the theme applies on the next XFCE login"
   fi
@@ -2060,6 +2295,7 @@ apply_panel() {
   xfconf_set_uint xfce4-panel /panels/panel-1/size 32
   xfconf_set_uint xfce4-panel /panels/panel-1/icon-size 16
   xfconf_set_bool xfce4-panel /panels/panel-1/position-locked true
+  xfconf_set_bool xfce4-panel /panels/panel-1/disable-struts false
   xfconf_set_str  xfce4-panel /panels/panel-1/output-name Primary
   xfconf_as_target -c xfce4-panel -p /panels/panel-1/plugin-ids --force-array "${ids_args[@]}" || true
 
@@ -2763,18 +2999,77 @@ Hidden=true
   done
 }
 
+# BottomPadding is in tenths of a percent of IconSize (pixels = value/10 * icon-size).
+plank_bottom_padding() {
+  python3 -c "print(round((${PANEL_SIZE} + ${PLANK_ABOVE_GAP}) / float(${PLANK_ICON_SIZE}) * 10, 2))"
+}
+
+# Custom theme that lifts the dock icons above the XP bottom taskbar. Stock
+# Plank has no vertical offset key; offset is only along the screen edge.
+install_plank_theme() {
+  local dest_user="${HOME}/.local/share/plank/themes/${PLANK_THEME_NAME}/dock.theme"
+  local dest_sys="/usr/share/plank/themes/${PLANK_THEME_NAME}/dock.theme"
+  local pad
+  pad="$(plank_bottom_padding)"
+  mkdir -p "$(dirname "${dest_user}")"
+  cat > "${dest_user}" <<EOF
+# Managed by xfce-xp-luna-automated-setup. BottomPadding lifts the dock
+# above the ${PANEL_SIZE}px XP taskbar (plus a ${PLANK_ABOVE_GAP}px gap).
+[PlankTheme]
+TopRoundness=4
+BottomRoundness=0
+LineWidth=0
+OuterStrokeColor=0;;0;;0;;0
+FillStartColor=0;;0;;0;;0
+FillEndColor=0;;0;;0;;0
+InnerStrokeColor=0;;0;;0;;0
+
+[PlankDockTheme]
+HorizPadding=0
+TopPadding=-7
+BottomPadding=${pad}
+ItemPadding=3
+IndicatorSize=5
+IconShadowSize=1
+UrgentBounceHeight=1.6666666666666667
+LaunchBounceHeight=0.625
+FadeOpacity=1
+ClickTime=50
+UrgentBlinkTime=700
+LaunchBouncePeriod=600
+UrgentBouncePeriod=600
+IndicatorPeriod=2000
+GlowSize=30
+GlowTime=10000
+GlowPulseTime=2000
+ClickEffectTime=0
+SlideTime=300
+FadeTime=250
+HideTime=150
+ItemMoveTime=450
+CascadeHide=true
+EOF
+  if can_write_system; then
+    mkdir -p "$(dirname "${dest_sys}")"
+    cp -a "${dest_user}" "${dest_sys}"
+  fi
+  log "Installed Plank theme ${PLANK_THEME_NAME} (BottomPadding=${pad}) so the dock sits above the ${PANEL_SIZE}px taskbar"
+}
+
 apply_plank() {
   local schema="net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/"
   mkdir -p "${HOME}/.config/plank/dock1/launchers"
 
   hide_extra_plank_autostarts
+  install_plank_theme
   if have gsettings; then
     gsettings_as_target set "${schema}" position 'bottom' || true
     gsettings_as_target set "${schema}" hide-mode 'none' || true
-    gsettings_as_target set "${schema}" theme 'Transparent' || true
-    gsettings_as_target set "${schema}" icon-size 48 || true
+    gsettings_as_target set "${schema}" theme "${PLANK_THEME_NAME}" || true
+    gsettings_as_target set "${schema}" icon-size "${PLANK_ICON_SIZE}" || true
     gsettings_as_target set "${schema}" alignment 'center' || true
     gsettings_as_target set "${schema}" items-alignment 'center' || true
+    gsettings_as_target set "${schema}" offset 0 || true
     gsettings_as_target set "${schema}" auto-pinning false || true
     gsettings_as_target set "${schema}" pinned-only false || true
     gsettings_as_target set "${schema}" zoom-enabled false || true
@@ -3266,6 +3561,10 @@ cmd_remove() {
   remove_path "${HOME}/.local/bin/xfce-xp-luna-plank"
   remove_path "${HOME}/.local/share/backgrounds/xfce-xp-luna"
   remove_path "${HOME}/.config/xfce-xp-luna"
+  remove_path "${HOME}/.local/share/plank/themes/${PLANK_THEME_NAME}"
+  if can_write_system; then
+    remove_path "/usr/share/plank/themes/${PLANK_THEME_NAME}"
+  fi
 
   # A backup taken after an earlier install may already contain *our*
   # Thunar override (Icon= points at Windows-XP-Jeff). Treat that as ours
@@ -3574,6 +3873,15 @@ cmd_verify() {
     else
       pass_fail "plank running" 1 "pid $(pgrep -u "${TARGET_USER}" -x plank | tr '\n' ' ')"
     fi
+    if have gsettings; then
+      raw="$(gsettings_as_target get net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/dock1/ theme 2>/dev/null || true)"
+      raw="${raw#\'}"; raw="${raw%\'}"
+      if [[ "${raw}" == "${PLANK_THEME_NAME}" ]]; then
+        pass_fail "Plank theme selected" 1 "${raw}"
+      else
+        pass_fail "Plank theme selected" 0 "theme='${raw}' (want ${PLANK_THEME_NAME})"
+      fi
+    fi
   else
     pass_fail "plank running" 0 "not running"
   fi
@@ -3622,6 +3930,45 @@ cmd_verify() {
     pass_fail "single Plank autostart" 1 "${PLANK_AUTOSTART}"
   else
     pass_fail "single Plank autostart" 0 "enabled plank autostart entries: ${plank_autos}"
+  fi
+
+  local desk_xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  local wall=""
+  for wall in "${SYS_WALL_ROOT}/bliss.jpg" "${HOME}/.local/share/backgrounds/xfce-xp-luna/bliss.jpg" \
+              "${SYS_WALL_ROOT}/xp-landscape.png" "${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"; do
+    [[ -s "${wall}" ]] && break
+    wall=""
+  done
+  if [[ -n "${wall}" ]]; then
+    pass_fail "wallpaper file installed" 1 "${wall}"
+  else
+    pass_fail "wallpaper file installed" 0 "missing Bliss JPEG or fallback landscape under ${SYS_WALL_ROOT}"
+  fi
+  if [[ -f "${desk_xml}" ]] && grep -q 'last-image' "${desk_xml}" && grep -qE 'image-style" type="int" value="5"' "${desk_xml}"; then
+    if grep -qE 'monitorVirtual-1|monitorqxl-0|monitorQXL-0' "${desk_xml}"; then
+      pass_fail "wallpaper written for all monitor backdrops" 1 "includes VM monitor names"
+    else
+      pass_fail "wallpaper written for all monitor backdrops" 1 "${desk_xml}"
+    fi
+  else
+    pass_fail "wallpaper written for all monitor backdrops" 0 "missing last-image or image-style=5 in ${desk_xml}"
+  fi
+
+  local plank_theme="${HOME}/.local/share/plank/themes/${PLANK_THEME_NAME}/dock.theme"
+  [[ -f "${plank_theme}" ]] || plank_theme="/usr/share/plank/themes/${PLANK_THEME_NAME}/dock.theme"
+  local want_pad
+  want_pad="$(plank_bottom_padding 2>/dev/null || echo 8.33)"
+  if [[ -f "${plank_theme}" ]] && grep -q "^BottomPadding=${want_pad}" "${plank_theme}"; then
+    pass_fail "Plank theme sits above the taskbar" 1 "${PLANK_THEME_NAME} BottomPadding=${want_pad}"
+  elif [[ -f "${plank_theme}" ]]; then
+    pass_fail "Plank theme sits above the taskbar" 0 "theme present but BottomPadding is not ${want_pad}"
+  else
+    pass_fail "Plank theme sits above the taskbar" 0 "missing ${PLANK_THEME_NAME} dock.theme"
+  fi
+  if [[ -f "${panel_xml}" ]] && grep -q 'disable-struts" type="bool" value="false"' "${panel_xml}"; then
+    pass_fail "panel reserves space for the dock" 1 "disable-struts=false"
+  else
+    pass_fail "panel reserves space for the dock" 0 "xfce4-panel.xml missing disable-struts=false"
   fi
 
   if [[ "${skip_session}" -eq 1 ]]; then
