@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.15.0"
+VERSION="1.15.1"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -67,13 +67,8 @@ PANEL_SIZE=32
 PLANK_ICON_SIZE=48
 PLANK_ABOVE_GAP=8
 PLANK_THEME_NAME="XPLuna"
-# Public mirrors of the Windows XP Bliss photograph (Charles O'Rear).
-# The image is not stored in this repository (Microsoft holds the copyright).
-BLISS_URLS=(
-  "https://archive.org/download/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
-  "https://ia600706.us.archive.org/28/items/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
-  "https://ia801007.us.archive.org/13/items/theoriginalfilesofsomewindowswallpapers/bliss%20600dpi.jpg"
-)
+# Original XP-style landscape shipped in the repo / ISO (not Microsoft's Bliss).
+BUNDLED_WALLPAPER_REL="assets/wallpapers/xp-ubuntu-hills.jpg"
 XP_DESKTOP_COLOR="#3A6EA5"
 ORIGINAL_BACKUP="${BACKUP_ROOT}/original"
 PKG_MANIFEST="${BACKUP_ROOT}/packages-installed-by-script.txt"
@@ -1505,7 +1500,7 @@ install_tree() {
   cp -a "${src}" "${dest}"
 }
 
-# Write a simple sky-and-hill landscape (not Microsoft's Bliss photograph).
+# Write a simple sky-and-hill landscape used only if the bundled wallpaper is missing.
 generate_xp_wallpaper() {
   local dest="$1"
   mkdir -p "$(dirname "${dest}")"
@@ -1513,6 +1508,7 @@ generate_xp_wallpaper() {
 import struct, zlib, sys
 from pathlib import Path
 dest = Path(sys.argv[1])
+dest.parent.mkdir(parents=True, exist_ok=True)
 w, h = 1280, 800
 
 def px(x, y):
@@ -1560,7 +1556,7 @@ dest.write_bytes(png)
 PY
 }
 
-# Print "WIDTHxHEIGHT jpeg N bytes" and return 0 if path is a usable Bliss-sized JPEG.
+# Print "WIDTHxHEIGHT jpeg N bytes" and return 0 if path is a usable wallpaper JPEG.
 wallpaper_is_usable_jpeg() {
   local path="$1"
   python3 - "${path}" <<'PY'
@@ -1598,25 +1594,18 @@ sys.exit(0)
 PY
 }
 
-# Try each public mirror. Prints the successful URL on stdout.
-download_bliss() {
-  local dest="$1" url tmp=""
-  tmp="$(mktemp "${TMPDIR:-/tmp}/xfce-xp-luna-bliss.XXXXXX.jpg")"
-  for url in "${BLISS_URLS[@]}"; do
-    log "Trying to download the Windows XP Bliss wallpaper from ${url}"
-    if have curl && curl -fsSL --retry 2 --max-time 90 -A "xfce-xp-luna-automated-setup/${VERSION}" -o "${tmp}" "${url}"; then
-      if wallpaper_is_usable_jpeg "${tmp}" >/dev/null; then
-        mkdir -p "$(dirname "${dest}")"
-        mv -f "${tmp}" "${dest}"
-        printf '%s\n' "${url}"
-        return 0
-      fi
-      warn "Downloaded file from ${url} was not a usable JPEG (size/type/dimensions); trying the next mirror"
-    else
-      warn "Download failed from ${url}"
+# Resolve the bundled wallpaper next to this script (repo tree or ISO layout).
+bundled_wallpaper_path() {
+  local c
+  for c in \
+    "${SCRIPT_DIR}/${BUNDLED_WALLPAPER_REL}" \
+    "${SCRIPT_DIR}/xfce-xp-luna-automated-setup/${BUNDLED_WALLPAPER_REL}"
+  do
+    if wallpaper_is_usable_jpeg "${c}" >/dev/null; then
+      printf '%s\n' "${c}"
+      return 0
     fi
   done
-  rm -f "${tmp}"
   return 1
 }
 
@@ -1642,11 +1631,12 @@ wallpaper_known_prefixes() {
 # key and for well-known VM monitor names (monitorVirtual-1, monitorqxl-0, ...).
 write_desktop_wallpaper_xml() {
   local xml="$1" wp="$2"
-  python3 - "${xml}" "${wp}" "${XP_DESKTOP_COLOR}" <<'PY'
-import sys, xml.etree.ElementTree as ET
+  if ! python3 - "${xml}" "${wp}" "${XP_DESKTOP_COLOR}" <<'PY'
+import os, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 
-dest, wallpaper, color = sys.argv[1], sys.argv[2], sys.argv[3]
+dest = Path(sys.argv[1])
+wallpaper, color = sys.argv[2], sys.argv[3]
 known = [
     "monitor0", "monitor1",
     "monitorVirtual-1", "monitorVirtual1",
@@ -1728,7 +1718,7 @@ for mon in known:
         apply_slot(wnode)
 
 dest.parent.mkdir(parents=True, exist_ok=True)
-tree.write(dest, encoding="UTF-8", xml_declaration=True)
+tree.write(os.fspath(dest), encoding="UTF-8", xml_declaration=True)
 text = dest.read_text()
 if "xfce-xp-luna-automated-setup" not in text:
     if text.startswith("<?xml"):
@@ -1738,6 +1728,10 @@ if "xfce-xp-luna-automated-setup" not in text:
         text = "<!-- Managed by xfce-xp-luna-automated-setup -->\n" + text
     dest.write_text(text)
 PY
+  then
+    warn "Could not write the xfce4-desktop wallpaper XML at ${xml}; the one-shot autostart and xfconf apply will still try on login"
+    return 0
+  fi
 }
 
 apply_wallpaper_xfconf() {
@@ -1769,34 +1763,36 @@ apply_wallpaper_xfconf() {
 }
 
 install_wallpaper() {
-  local dest_sys="${SYS_WALL_ROOT}/bliss.jpg"
-  local dest_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/bliss.jpg"
+  local dest_sys="${SYS_WALL_ROOT}/xp-ubuntu-hills.jpg"
+  local dest_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-ubuntu-hills.jpg"
   local fallback_sys="${SYS_WALL_ROOT}/xp-landscape.png"
   local fallback_user="${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"
-  local dest_bliss fallback url detail=""
+  local dest_wall fallback bundled detail=""
   if can_write_system; then
-    dest_bliss="${dest_sys}"
+    dest_wall="${dest_sys}"
     fallback="${fallback_sys}"
   else
-    dest_bliss="${dest_user}"
+    dest_wall="${dest_user}"
     fallback="${fallback_user}"
   fi
-  mkdir -p "$(dirname "${dest_bliss}")" "$(dirname "${fallback}")"
+  mkdir -p "$(dirname "${dest_wall}")" "$(dirname "${fallback}")"
 
-  if detail="$(wallpaper_is_usable_jpeg "${dest_bliss}")"; then
-    log "Using the already installed Windows XP Bliss wallpaper at ${dest_bliss} (${detail})"
-    WALLPAPER_PATH="${dest_bliss}"
-  elif url="$(download_bliss "${dest_bliss}")"; then
-    detail="$(wallpaper_is_usable_jpeg "${dest_bliss}" || true)"
-    log "Installed the Windows XP Bliss wallpaper at ${dest_bliss} (from ${url}; ${detail})"
-    WALLPAPER_PATH="${dest_bliss}"
+  if detail="$(wallpaper_is_usable_jpeg "${dest_wall}")"; then
+    log "Using the already installed XP-style Ubuntu hills wallpaper at ${dest_wall} (${detail})"
+    WALLPAPER_PATH="${dest_wall}"
+  elif bundled="$(bundled_wallpaper_path)"; then
+    mkdir -p "$(dirname "${dest_wall}")"
+    cp -a "${bundled}" "${dest_wall}"
+    detail="$(wallpaper_is_usable_jpeg "${dest_wall}" || true)"
+    log "Installed the XP-style Ubuntu hills wallpaper at ${dest_wall} (copied from ${bundled}; ${detail})"
+    WALLPAPER_PATH="${dest_wall}"
   else
     if [[ ! -s "${fallback}" ]]; then
-      log "Creating a Bliss-like landscape wallpaper at ${fallback}"
-      generate_xp_wallpaper "${fallback}"
+      log "Creating a generated landscape wallpaper at ${fallback}"
+      generate_xp_wallpaper "${fallback}" || warn "Could not generate the fallback landscape at ${fallback}"
     fi
     WALLPAPER_PATH="${fallback}"
-    warn "Could not download the Windows XP Bliss wallpaper from the configured mirrors; using a Bliss-like landscape at ${fallback} instead."
+    warn "The bundled XP-style Ubuntu hills wallpaper is missing or unreadable (looked for ${SCRIPT_DIR}/${BUNDLED_WALLPAPER_REL}); using a generated landscape at ${fallback} instead."
   fi
 
   if can_write_system && [[ -s "${WALLPAPER_PATH}" ]]; then
@@ -1831,14 +1827,15 @@ write_xfconf_xml() {
   local dest="$1" channel="$2"
   shift 2
   mkdir -p "$(dirname "${dest}")"
-  python3 - "${dest}" "${channel}" "$@" <<'PY'
-import sys, xml.etree.ElementTree as ET
+  if ! python3 - "${dest}" "${channel}" "$@" <<'PY'
+import os, sys, xml.etree.ElementTree as ET
 from pathlib import Path
 
 dest = Path(sys.argv[1])
 channel = sys.argv[2]
 # remaining args: path|type|value  (type "array" uses comma-separated typ:val)
 updates = sys.argv[3:]
+dest.parent.mkdir(parents=True, exist_ok=True)
 
 def load():
     if dest.exists():
@@ -1889,7 +1886,7 @@ for item in updates:
 # ElementTree comment support
 if not dest.exists() or "xfce-xp-luna-automated-setup" not in dest.read_text(errors="ignore"):
     pass
-tree.write(dest, encoding="UTF-8", xml_declaration=True)
+tree.write(os.fspath(dest), encoding="UTF-8", xml_declaration=True)
 # prepend a comment by rewriting text
 text = dest.read_text()
 if "xfce-xp-luna-automated-setup" not in text:
@@ -1900,6 +1897,10 @@ if "xfce-xp-luna-automated-setup" not in text:
         text = "<!-- Managed by xfce-xp-luna-automated-setup -->\n" + text
     dest.write_text(text)
 PY
+  then
+    warn "Could not write xfconf XML at ${dest} (channel ${channel})"
+    return 0
+  fi
 }
 
 write_appearance_xml() {
@@ -1924,7 +1925,7 @@ write_panel_xml() {
   local xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
   local tasklist=""
   tasklist="$(valid_plugin_name tasklist || true)"
-  python3 - "${xml}" "${PANEL_POSITION}" "${CLOCK_FMT}" "${CLOCK_FONT}" "${CLOCK_TOOLTIP}" "${tasklist}" <<'PY'
+  if ! python3 - "${xml}" "${PANEL_POSITION}" "${CLOCK_FMT}" "${CLOCK_FONT}" "${CLOCK_TOOLTIP}" "${tasklist}" <<'PY'
 import sys
 from pathlib import Path
 dest, position, clock_fmt, clock_font, clock_tip, tasklist = sys.argv[1:7]
@@ -2004,6 +2005,10 @@ Path(dest).parent.mkdir(parents=True, exist_ok=True)
 Path(dest).write_text(xml)
 print("panel plugins:", ",".join(str(i)+":"+plugins[i] for i in ids))
 PY
+  then
+    warn "Could not write the xfce4-panel layout XML at ${xml}"
+    return 0
+  fi
 }
 
 write_system_xfconf_fallback() {
@@ -3934,7 +3939,7 @@ cmd_verify() {
 
   local desk_xml="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
   local wall=""
-  for wall in "${SYS_WALL_ROOT}/bliss.jpg" "${HOME}/.local/share/backgrounds/xfce-xp-luna/bliss.jpg" \
+  for wall in "${SYS_WALL_ROOT}/xp-ubuntu-hills.jpg" "${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-ubuntu-hills.jpg" \
               "${SYS_WALL_ROOT}/xp-landscape.png" "${HOME}/.local/share/backgrounds/xfce-xp-luna/xp-landscape.png"; do
     [[ -s "${wall}" ]] && break
     wall=""
@@ -3942,7 +3947,7 @@ cmd_verify() {
   if [[ -n "${wall}" ]]; then
     pass_fail "wallpaper file installed" 1 "${wall}"
   else
-    pass_fail "wallpaper file installed" 0 "missing Bliss JPEG or fallback landscape under ${SYS_WALL_ROOT}"
+    pass_fail "wallpaper file installed" 0 "missing xp-ubuntu-hills.jpg or fallback landscape under ${SYS_WALL_ROOT}"
   fi
   if [[ -f "${desk_xml}" ]] && grep -q 'last-image' "${desk_xml}" && grep -qE 'image-style" type="int" value="5"' "${desk_xml}"; then
     if grep -qE 'monitorVirtual-1|monitorqxl-0|monitorQXL-0' "${desk_xml}"; then
