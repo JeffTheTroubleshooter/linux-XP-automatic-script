@@ -10,7 +10,7 @@ The desktop install does **not** change GNOME settings. `sudo` is used for packa
 
 - Checks required tools first. For each missing tool it prints the tool name, the exact package for the detected distro, and why it is needed, then one copy-paste install command (`sudo dnf install -y ...` on Fedora, `sudo apt update && sudo apt install -y ...` on Ubuntu) and a y/N prompt to run it.
 - Installs the required packages (unless you pass `--skip-packages`). See [Required packages](#required-packages).
-- Records a manifest of packages that were **not** already installed, so `--remove --purge-packages` can undo only those.
+- Records a manifest of packages that were **not** already installed. `--remove` asks whether to also remove those packages (default No); `--purge-packages` skips the prompt and removes only the manifest entries, never pre-existing packages.
 - Downloads B00merang Windows XP theme and icon packs (release 3.1) into `~/.themes` and `~/.icons` (owned by the target user) and, when run with sudo, also into `/usr/share/themes` and `/usr/share/icons` so the system can load them.
 - Adds a small `Windows-XP-Jeff` icon theme (inherits `Windows-XP-3.1`) that maps `folder`, `inode-directory`, `folder-open`, `user-home`, `user-desktop`, and related places icons to the XP yellow folder at every common size (the upstream 48px folder icons are missing, which is why Thunar otherwise falls back to the default icon).
 - Points `~/.local/share/applications/thunar.desktop` (and the Plank Files/Thunar pin) at that XP folder icon.
@@ -38,7 +38,7 @@ With no arguments this opens an interactive menu:
 6. Apply the 5-second login stop-timeout fix
 7. Quit
 
-Install, remove, and the login-screen options ask **y/N** before each step, print a short summary, then ask `Proceed? [y/N]`. Theme, dock, panel, and package steps default to Yes if you press Enter. Destructive confirms (remove, `--purge-packages`, login-screen install or revert) default to No.
+Install, remove, and the login-screen options ask **y/N** before each step, print a short summary, then ask `Proceed? [y/N]`. Theme, dock, panel, and package steps default to Yes if you press Enter. Destructive confirms (remove, the package-removal prompt on `--remove`, login-screen install or revert) default to No. `--yes` answers yes to those, including Proceed, except the package-removal prompt on `--remove`: packages are kept unless you also pass `--purge-packages`.
 
 ```bash
 ./install.sh --install
@@ -69,11 +69,11 @@ The distro is read from `/etc/os-release`. For tests only, you can set `XP_FORCE
 | `--install` | Desktop install. Prompts before each step unless `--yes`. |
 | `--skip-packages` | Do not run `dnf` or `apt`. Use this when the required packages are already installed. Still writes an empty package manifest if none exists. |
 | `--verify` | Run the install verification table only (no prompts). Runs as the target user even if you started the script with sudo. Auto-fixes known wrong panel plugin-name aliases when a live XFCE session exists. Respawns the panel with `setsid -f xfce4-panel` only as that user, never as root. Session-only checks are skipped if you are not inside XFCE. |
-| `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. |
+| `--remove` | Revert everything this script added (see [Remove](#remove)). Confirms first; default is No. Also asks whether to remove packages this script installed (default No). `--yes` does not purge those packages unless you also pass `--purge-packages`. |
 | `--uninstall` | Same as `--remove`. |
 | `--dry-run` | Show the prompts and the plan for install (the default), `--remove`, `--xp-login`, or `--xp-login-revert`, and change nothing. |
-| `-y`, `--yes` | Answer yes to prompts, including Proceed and destructive confirms. Does **not** install the optional XP Welcome login screen unless you also pass `--xp-login`. Use this for non-interactive runs. |
-| `--purge-packages` | With `--remove` only: `sudo dnf remove` or `sudo apt-get remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Still asks before doing it unless `--yes`. |
+| `-y`, `--yes` | Answer yes to prompts, including Proceed and destructive confirms, except the package-removal prompt on `--remove` (packages are kept unless you also pass `--purge-packages`). Does **not** install the optional XP Welcome login screen unless you also pass `--xp-login`. Use this for non-interactive runs. |
+| `--purge-packages` | With `--remove` only: `sudo dnf remove` or `sudo apt-get remove` packages listed in the install-time manifest (packages that were **not** already installed). Never removes pre-existing packages. Skips the package-removal prompt (already yes). |
 | `--reset-dock` | On install, rebuild Plank pins from the current GNOME `favorite-apps` list instead of keeping an existing dock. |
 | `--xp-login` | Optional. Install the WelcomeXP LightDM login screen (see [XP Welcome login screen](#xp-welcome-login-screen)). Warns that this replaces GDM for GNOME too. |
 | `--xp-login-revert` | Switch the login screen back to GDM. Does not restart the running display manager. Confirms first; default is No. Also removes this project's 5-second login-session stop-timeout drop-in if it is present. |
@@ -150,11 +150,11 @@ Node 18.20.8 is required to build nody-greeter 1.6.2. If that Node version (and 
 - Deletes `~/.config/autostart/plank.desktop` unless the backup had a pre-existing copy, which is restored.
 - Deletes the download cache in `~/.cache/xfce-xp-luna-setup`.
 - Stops Plank and restarts `xfce4-panel` with `setsid` if you are in an XFCE session.
-- With `--purge-packages`, runs `sudo dnf remove` or `sudo apt-get remove` only on packages recorded in the manifest.
+- Asks whether to also remove packages this script installed (`Also remove these packages with sudo apt-get remove?` or `sudo dnf remove?`, default No). The script first lists the packages recorded in the install-time manifest (packages that were **not** already installed; pre-existing packages are never removed). `--purge-packages` skips that prompt and removes those packages. `--yes` alone keeps packages. If you answer yes, it runs `sudo dnf remove` or `sudo apt-get remove` only on the manifest entries.
 - Deletes `~/.local/bin/xfce-apply-display-layout`, its XFCE autostart entry, and the saved EDID layout profile.
 - If the WelcomeXP login screen was installed by this project (marker file, or `/etc/lightdm/lightdm.conf.d/99-welcomexp.conf` is present), runs the login-script revert so the next boot uses GDM again. The running display manager is not restarted. Revert also deletes `/etc/systemd/system/session-.scope.d/10-fast-stop.conf` when that file was written by this project, then runs `systemctl daemon-reload`. If this script installed nvm, you are asked whether to remove that nvm directory (default No). `sudo ./setup-xp-login.sh --revert --purge-nvm` removes it non-interactively; a plain `--yes --revert` leaves nvm in place.
 
-`--remove --dry-run` prints the same plan and exits without changing anything. After a real remove, a PASS/FAIL table confirms each item is gone (or correctly restored from the pre-install backup).
+`--remove --dry-run` shows the same prompts (including the package-removal question) and the plan, then exits without changing anything. After a real remove, a PASS/FAIL table confirms each item is gone (or correctly restored from the pre-install backup).
 
 ## Verification table
 

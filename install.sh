@@ -5,7 +5,7 @@
 # Detects the distro from /etc/os-release (override with XP_FORCE_DISTRO=ubuntu|fedora).
 set -euo pipefail
 
-VERSION="1.15.1"
+VERSION="1.16.0"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 
@@ -162,13 +162,18 @@ Usage:
   ${SCRIPT_NAME} --verify       Run install checks only (as the target user,
                                 even under sudo; skips session checks if you
                                 are not inside XFCE)
-  ${SCRIPT_NAME} --remove       Revert everything this script added
+  ${SCRIPT_NAME} --remove       Revert everything this script added.
+                                Asks whether to also remove packages this
+                                script installed (default No). --yes does
+                                not purge packages unless you also pass
+                                --purge-packages
   ${SCRIPT_NAME} --uninstall    Same as --remove
   ${SCRIPT_NAME} --remove --dry-run
                                 Print what --remove would do, change nothing
   ${SCRIPT_NAME} --remove --purge-packages
                                 Also sudo remove packages this script
-                                installed (never pre-existing packages)
+                                installed (never pre-existing packages).
+                                Skips the package-removal prompt (already yes)
   ${SCRIPT_NAME} --reset-dock   On install, rebuild Plank pins from GNOME
                                 favorite-apps (default: keep an existing dock)
   ${SCRIPT_NAME} --xp-login     Optional: install the WelcomeXP LightDM login
@@ -189,10 +194,12 @@ Usage:
   --help                        Show this help
 
 Install and remove ask y/N before each step, print a short summary, then
-ask Proceed? [y/N]. Destructive actions (remove, --purge-packages, and XP
+ask Proceed? [y/N]. Destructive actions (remove, package purge, and XP
 login revert) default to No if you just press Enter. --yes answers yes to
-those, including Proceed. The optional XP Welcome login screen is installed
-only when you pass --xp-login (and confirm, or also pass --yes).
+those, including Proceed, except the optional package-removal prompt on
+--remove: packages are kept unless you also pass --purge-packages. The
+optional XP Welcome login screen is installed only when you pass --xp-login
+(and confirm, or also pass --yes).
 
 If stdin is not a terminal and you did not pass --yes, the script aborts
 unless answers are piped in. --dry-run still shows the prompts and the
@@ -1231,7 +1238,7 @@ write_package_manifest() {
   fi
   {
     printf '# Packages that were not already installed when this script first ran.\n'
-    printf '# Used by --remove --purge-packages. Do not add pre-existing packages.\n'
+    printf '# Used by --remove (package-removal prompt or --purge-packages). Do not add pre-existing packages.\n'
     if ((${#MISSING_REQUIRED_PKGS[@]})); then
       printf '%s\n' "${MISSING_REQUIRED_PKGS[@]}"
     fi
@@ -3326,6 +3333,52 @@ reload_xfce_after_restore() {
   ensure_panel_running || warn "xfce4-panel did not come back; run: setsid -f xfce4-panel"
 }
 
+# Fill the named array with package names from the install-time manifest
+# (comments and blank lines skipped). Returns 0 if any names were found.
+read_manifest_packages() {
+  local -n _pkgs_out="$1"
+  _pkgs_out=()
+  [[ -s "${PKG_MANIFEST}" ]] || return 1
+  mapfile -t _pkgs_out < <(awk 'NF && $1 !~ /^#/' "${PKG_MANIFEST}")
+  ((${#_pkgs_out[@]}))
+}
+
+# Print the list of script-installed packages that would be removed.
+# Returns 0 if there is at least one name, 1 if the manifest is missing or empty.
+print_manifest_package_list() {
+  local -a pkgs=()
+  if ! read_manifest_packages pkgs; then
+    printf '%s\n' "No package manifest (or it is empty) at ${PKG_MANIFEST}."
+    printf '%s\n' "There are no script-installed packages to remove (pre-existing packages are never removed)."
+    return 1
+  fi
+  printf '%s\n' "These packages were recorded as installed by this script (never pre-existing packages) and would be removed:"
+  printf '  %s\n' "${pkgs[@]}"
+  return 0
+}
+
+# Decide whether --remove should also purge script-installed packages.
+# --purge-packages: already yes, no prompt.
+# --yes without --purge-packages: keep packages (do not purge silently).
+# Otherwise ask y/N, default No. --dry-run still shows the prompt and changes nothing.
+offer_remove_script_packages() {
+  printf '%s\n' ''
+  if ! print_manifest_package_list; then
+    return 1
+  fi
+  if [[ "${PURGE_PACKAGES}" -eq 1 ]]; then
+    printf '%s\n' "Will remove the packages listed above because you passed --purge-packages."
+    return 0
+  fi
+  # --yes answers yes to other remove prompts, but must not purge packages
+  # silently. Pass --purge-packages as well if a non-interactive purge is wanted.
+  if [[ "${ASSUME_YES}" -eq 1 ]]; then
+    printf '%s\n' "Also remove these packages with sudo ${PKG_MGR} remove? [y/N] n  (--yes keeps packages unless you also pass --purge-packages)"
+    return 1
+  fi
+  confirm "Also remove these packages with sudo ${PKG_MGR} remove?" n
+}
+
 purge_script_packages() {
   local -a pkgs=() safe=() p
   if [[ ! -s "${PKG_MANIFEST}" ]]; then
@@ -3497,13 +3550,12 @@ cmd_remove() {
   fi
   plan+=("Revert XP Luna desktop changes (themes, icons, Thunar, Plank, panel, layout helper)")
 
-  if [[ "${PURGE_PACKAGES}" -eq 1 ]]; then
-    if confirm "Also sudo ${PKG_MGR} remove packages this script installed (never pre-existing packages)?" n; then
-      DO_STEP_PURGE=1
-      plan+=("sudo ${PKG_MGR} remove packages listed in the install-time manifest")
-    else
-      PURGE_PACKAGES=0
-    fi
+  if offer_remove_script_packages; then
+    DO_STEP_PURGE=1
+    PURGE_PACKAGES=1
+    plan+=("sudo ${PKG_MGR} remove packages listed in the install-time manifest")
+  else
+    PURGE_PACKAGES=0
   fi
   if xp_login_is_installed; then
     xp_login_warning
@@ -3624,7 +3676,7 @@ cmd_remove() {
     purge_script_packages
   else
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      printf '  [dry-run] packages will be left installed (pass --purge-packages to remove only manifest entries)\n'
+      printf '  [dry-run] packages will be left installed (answer yes to the package-removal prompt, or pass --purge-packages, to remove only manifest entries)\n'
       if [[ -s "${PKG_MANIFEST}" ]]; then
         printf '  [dry-run] manifest packages:\n'
         sed 's/^/    /' "${PKG_MANIFEST}"
